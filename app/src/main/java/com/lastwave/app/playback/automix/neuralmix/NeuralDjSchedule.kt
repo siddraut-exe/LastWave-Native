@@ -22,4 +22,11 @@ object NeuralDjSchedule {
 
     fun rank(score: CompatibilityScore?): Double? = score?.score?.takeIf { it.isFinite() }
     fun winner(scores: List<Double?>): Int? = NeuralQueueOptimizer.prioritize(scores).firstOrNull()
+
+    /** A seek that lands on the same media item invalidates nothing: the outro
+     * window, candidate queue and any committed selection are all unaffected.
+     * Only a seek that actually changes which item is current should reset
+     * the scan (a real track change is also handled separately on transition). */
+    fun seekChangedTrack(oldMediaItemIndex: Int, newMediaItemIndex: Int): Boolean =
+        oldMediaItemIndex != newMediaItemIndex
 }

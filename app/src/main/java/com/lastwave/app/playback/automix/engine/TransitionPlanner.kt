@@ -102,6 +102,9 @@ object TransitionPlanner {
             return MixBypass("short track")
         }
         if (isAlbumSequence(input.outgoing, input.incoming)) return MixBypass("album sequence plays gapless")
+        if (input.settings.neuralMixEnabled && input.outgoingSignature?.let {
+                abs(it.durationMs - input.outgoingDurationMs) > 2_000L
+            } == true) return MixBypass("Outgoing decoded duration differs from acoustic analysis")
         val outro = input.outgoingSignature?.outro
         val intro = input.incomingSignature?.intro
         val outEnd = outro?.audibleEndMs

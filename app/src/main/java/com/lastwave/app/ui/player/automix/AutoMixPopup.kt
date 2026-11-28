@@ -355,10 +355,18 @@ private fun AutoMixPopupContent(
     }
     val seconds = ((view.cueOutMs - progress.positionMs) / 1_000L).coerceAtLeast(0L)
     val status = when (telemetry.phase) {
-        BlendPhase.BLENDING -> if (view.neuralMode && view.style != TransitionStyle.HARMONIC_BEATMIX)
-            "Fallback live · $kind" else "Live \u2022 $kind"
-        BlendPhase.MIX_COMPLETED -> if (view.neuralMode && view.style != TransitionStyle.HARMONIC_BEATMIX)
-            "NeuralMix didn’t beat-mix · $kind complete" else "Mix complete"
+        BlendPhase.BLENDING -> when {
+            view.neuralMode && telemetry.beatLockLost -> "Beat lock lost · $kind live"
+            view.neuralMode && view.style != TransitionStyle.HARMONIC_BEATMIX -> "Fallback live · $kind"
+            view.neuralMode && !telemetry.beatClockAligned -> "Aligning clocks · $kind"
+            else -> "Live \u2022 $kind"
+        }
+        BlendPhase.MIX_COMPLETED -> when {
+            view.neuralMode && telemetry.beatLockLost -> "Beat lock lost · $kind complete"
+            view.neuralMode && view.style != TransitionStyle.HARMONIC_BEATMIX -> "NeuralMix didn’t beat-mix · $kind complete"
+            view.neuralMode && !telemetry.beatClockAligned -> "Mix complete · beat lock unverified"
+            else -> "Mix complete"
+        }
         else -> if (view.neuralMode && view.style != TransitionStyle.HARMONIC_BEATMIX)
             "Fallback: $kind in ${seconds / 60}:${"%02d".format(seconds % 60)}"
         else "$kind in ${seconds / 60}:${"%02d".format(seconds % 60)}"

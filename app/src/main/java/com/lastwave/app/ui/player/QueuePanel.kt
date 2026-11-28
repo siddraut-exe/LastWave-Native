@@ -348,10 +348,10 @@ internal fun QueuePanel(
     } else 0
     val neuralEnd = state.currentIndex + neuralPriorityCount
     val neuralStatus = when {
-        state.deckBlendTelemetry.noMixCompleted -> "NeuralMix didn’t mix"
         state.deckBlendTelemetry.isBlendingActive -> state.deckBlendTelemetry.mixStatusLabel
-        !neuralStateMatches -> "Waiting for analysis"
-        else -> neuralQueue.stage
+        neuralStateMatches -> neuralQueue.stage
+        state.deckBlendTelemetry.noMixCompleted -> "NeuralMix didn’t mix"
+        else -> "Waiting for analysis"
     }
     val listState = rememberLazyListState()
     val haptics = LocalHapticFeedback.current
@@ -765,8 +765,7 @@ internal fun QueuePanel(
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(
-                                        "${if (neuralMode && neuralStateMatches && neuralKeys[index] !in duplicateNeuralKeys)
-                                            neuralQueue.originalPositions[neuralKeys[index]] ?: (index + 1) else index + 1}",
+                                        "${index + 1}",
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
                                         color = if (isCurrent) MaterialTheme.colorScheme.primary
@@ -794,7 +793,7 @@ internal fun QueuePanel(
                                         if (verifiedNext) {
                                             val label = "NEXT · Highest priority"
                                             val moved = originalPosition?.let { it - (index + 1) } ?: 0
-                                            val movement = if (neuralQueue.committed && moved != 0) " · ${if (moved > 0) "↑" else "↓"}${kotlin.math.abs(moved)}" else ""
+                                            val movement = if (neuralQueue.committed && moved != 0) " · ${if (moved > 0) "↑" else "↓"}${kotlin.math.abs(moved)} from #$originalPosition" else ""
                                             Text(label + movement, style = MaterialTheme.typography.labelSmall,
                                                 color = if (verifiedNext) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.primary,
                                                 fontWeight = if (verifiedNext) FontWeight.Bold else FontWeight.Medium)

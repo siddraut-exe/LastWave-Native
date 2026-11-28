@@ -10,6 +10,8 @@ import com.lastwave.app.data.lyrics.LyricsResult
 import com.lastwave.app.playback.PlayableTrack
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.launch
@@ -46,6 +48,22 @@ class AcousticSignatureExtractor @Inject constructor(
     private val inFlight = ConcurrentHashMap.newKeySet<String>()
     private val failed = ConcurrentHashMap<String, Long>()
     private val decodeLock = Mutex()
+    private val neuralJobs = ConcurrentHashMap<String, Job>()
+
+    /** Cancel obsolete NeuralMix work, not AutoMix's independent full-analysis jobs. */
+    fun cancelNeuralWork() {
+        neuralJobs.values.toList().forEach { it.cancel() }
+    }
+
+    private fun launchAnalysis(storageKey: String, neural: Boolean, block: suspend CoroutineScope.() -> Unit) {
+        val job = scope.launch(start = CoroutineStart.LAZY, block = block)
+        if (neural) neuralJobs[storageKey] = job
+        job.invokeOnCompletion {
+            neuralJobs.remove(storageKey, job)
+            inFlight.remove(storageKey)
+        }
+        job.start()
+    }
 
     private fun recentlyFailed(key: String): Boolean {
         val time = failed[key] ?: return false
@@ -54,8 +72,11 @@ class AcousticSignatureExtractor @Inject constructor(
         return false
     }
 
-    private fun introKey(key: String): String = "$key|neuralmix-intro"
-    private fun outroKey(key: String): String = "$key|neuralmix-outro-v1"
+    // Separate validated schema: old v4 full/partial entries are still readable by AutoMix,
+    // but can no longer authorize NeuralMix ranking or beat locking.
+    private fun legacyIntroKey(key: String): String = "$key|neuralmix-intro"
+    private fun introKey(key: String): String = "$key|neuralmix-intro-v2"
+    private fun outroKey(key: String): String = "$key|neuralmix-outro-v2"
 
     fun signature(key: String): AcousticSignature? = store.get(key)
 
@@ -63,31 +84,42 @@ class AcousticSignatureExtractor @Inject constructor(
         track.videoId?.takeIf { it.isNotBlank() }?.let { "video:$it" }
             ?: track.internalTrackId?.takeIf { it.isNotBlank() }?.let { "library:$it" }
 
-    fun recordingHint(track: PlayableTrack): AcousticSignature? = recordingIdentity(track)?.let(store::recordingHint)
-    fun rememberRecording(track: PlayableTrack, signature: AcousticSignature) {
-        recordingIdentity(track)?.let { store.rememberRecording(it, signature) }
+    fun recordingHint(track: PlayableTrack): AcousticSignature? = recordingIdentity(track)
+        ?.let { store.recordingHint("neural-v2:$it") }
+        ?.takeIf { it.key.endsWith("|neuralmix-intro-v2") && NeuralPrecision.validEdge(it, true, WINDOW_MS) }
+    private fun rememberRecording(track: PlayableTrack, signature: AcousticSignature) {
+        if (!signature.key.endsWith("|neuralmix-intro-v2") || !NeuralPrecision.validEdge(signature, true, WINDOW_MS)) return
+        recordingIdentity(track)?.let { store.rememberRecording("neural-v2:$it", signature) }
     }
 
 
     /** A candidate needs only its intro; keep that cache separate from a full signature. */
-    fun incomingSignature(key: String): AcousticSignature? =
-        signature(key)?.takeIf { it.intro != null } ?: store.get(introKey(key))
+    private fun incomingSignature(key: String): AcousticSignature? =
+        store.get(introKey(key))?.takeIf { NeuralPrecision.validEdge(it, true, WINDOW_MS) }
+
+    private fun fullAnalysisIntro(key: String): AcousticSignature? =
+        signature(key)?.takeIf { it.intro != null } ?: store.get(legacyIntroKey(key))
 
     fun status(key: String, introOnly: Boolean = false): String {
         val storageKey = if (introOnly) introKey(key) else key
-        val available = if (introOnly) incomingSignature(key) else signature(key)
+        val available = if (introOnly) neuralIncomingSignature(key) else signature(key)
         return when {
             available != null -> "available"
-            storageKey in inFlight || (introOnly && key in inFlight) -> "pending"
-            recentlyFailed(storageKey) || (introOnly && recentlyFailed(key)) -> "decode failed / retry cooldown"
+            storageKey in inFlight -> "pending"
+            recentlyFailed(storageKey) -> "decode failed / retry cooldown"
             else -> "not requested or unsupported input"
         }
     }
 
     /** True once [key] is analysed or has failed; false while pending or never requested. */
     fun isSettled(key: String): Boolean = recentlyFailed(key) || signature(key) != null
-    fun isIntroSettled(key: String): Boolean = incomingSignature(key) != null || recentlyFailed(introKey(key)) ||
-        (key !in inFlight && recentlyFailed(key))
+    fun isPrecisionSettled(key: String): Boolean {
+        if (key in inFlight) return false
+        if (recentlyFailed(key)) return true
+        val intro = key.endsWith("|neuralmix-precision-v2-intro")
+        return store.get(key)?.let { NeuralPrecision.validEdge(it, intro, PRECISION_WINDOW_MS) } == true
+    }
+    fun isIntroSettled(key: String): Boolean = neuralIncomingSignature(key)?.intro != null || recentlyFailed(introKey(key))
 
     fun request(key: String, track: PlayableTrack, input: AnalysisInput) =
         requestInternal(key, track, input, introOnly = false)
@@ -104,24 +136,23 @@ class AcousticSignatureExtractor @Inject constructor(
 
     fun outroStatus(key: String): String = when {
         neuralOutgoingSignature(key)?.outro != null -> "available"
-        outroKey(key) in inFlight || key in inFlight -> "pending"
+        outroKey(key) in inFlight -> "pending"
         recentlyFailed(outroKey(key)) -> "decode failed / retry cooldown"
         else -> "not requested or unsupported input"
     }
 
     private fun requestInternal(key: String, track: PlayableTrack, input: AnalysisInput, introOnly: Boolean, outroOnly: Boolean = false) {
         val storageKey = when { introOnly -> introKey(key); outroOnly -> outroKey(key); else -> key }
-        if (introOnly && (incomingSignature(key) != null || key in inFlight)) return
-        if (outroOnly && (neuralOutgoingSignature(key)?.outro != null || key in inFlight)) return
-        if (recentlyFailed(storageKey) || storageKey in inFlight || store.get(storageKey) != null) return
+        if (introOnly && neuralIncomingSignature(key)?.intro != null) return
+        if (outroOnly && neuralOutgoingSignature(key)?.outro != null) return
+        if (recentlyFailed(storageKey) || storageKey in inFlight || (!introOnly && !outroOnly && store.get(storageKey) != null)) return
         if (!inFlight.add(storageKey)) return
-        scope.launch {
+        launchAnalysis(storageKey, neural = introOnly || outroOnly) {
             try {
                 val signature = decodeLock.withLock {
-                    // Full analysis can reuse the intro once an in-flight candidate finishes.
-                    val cached = incomingSignature(key)
-                    if (introOnly && cached != null) cached.copy(key = storageKey, outro = null, outroRhythm = null)
-                    else withTimeoutOrNull(ANALYSIS_TIMEOUT_MS) { analyze(storageKey, input, track, introOnly, cached, outroOnly) }
+                    // Legacy full analysis and validated NeuralMix edges use separate namespaces.
+                    val cached = if (outroOnly) incomingSignature(key) else if (introOnly) null else fullAnalysisIntro(key)
+                    withTimeoutOrNull(ANALYSIS_TIMEOUT_MS) { analyze(storageKey, input, track, introOnly, cached, outroOnly) }
                 }
                 if (signature != null) {
                     // Edge-only records can be used immediately. A later lyrics update
@@ -135,9 +166,10 @@ class AcousticSignatureExtractor @Inject constructor(
                     if (!introOnly && complete.outro == null) {
                         // Preserve a useful intro, but allow a later outro retry.
                         if (complete.intro != null) {
-                            val partial = complete.copy(key = introKey(key))
-                            store.put(partial)
-                            rememberRecording(track, partial)
+                            if (!outroOnly) {
+                                val partial = complete.copy(key = legacyIntroKey(key))
+                                store.put(partial)
+                            }
                         }
                         failed[storageKey] = SystemClock.elapsedRealtime()
                     } else if (introOnly && complete.intro == null) {
@@ -155,8 +187,6 @@ class AcousticSignatureExtractor @Inject constructor(
                 if (error is kotlinx.coroutines.CancellationException) throw error
                 Log.w(TAG, "Analysis failed for '${track.title}'", error)
                 failed[storageKey] = SystemClock.elapsedRealtime()
-            } finally {
-                inFlight -= storageKey
             }
         }
     }
@@ -164,6 +194,8 @@ class AcousticSignatureExtractor @Inject constructor(
     private suspend fun analyze(key: String, input: AnalysisInput, track: PlayableTrack, introOnly: Boolean, cachedIntro: AcousticSignature?, outroOnly: Boolean): AcousticSignature? {
         val started = System.currentTimeMillis()
         val signature = PcmWindowDecoder(input).use { decoder ->
+            // An outro cannot be verified against catalog metadata alone.
+            if (outroOnly && decoder.durationMs <= 0L) return null
             val durationMs = decoder.durationMs.takeIf { it > 0L } ?: track.durationMs ?: return null
             if (durationMs <= 0L) return null
             suspend fun window(startMs: Long): Pair<WindowAnalysis, RhythmFingerprint?>? = try {
@@ -182,8 +214,7 @@ class AcousticSignatureExtractor @Inject constructor(
             // decoded duration indicates a different edit; don't reuse its intro.
             val cached = cachedIntro?.takeIf { kotlin.math.abs(it.durationMs - durationMs) < 500L }
             val outroStart = (durationMs - WINDOW_MS).coerceAtLeast(0L)
-            val intro = cached?.intro?.let { it to cached.introRhythm }
-                ?: if (outroOnly) null else window(0L)
+            val intro = if (outroOnly) null else cached?.intro?.let { it to cached.introRhythm } ?: window(0L)
             val outro = if (introOnly) null else if (outroStart == 0L && intro != null) intro
                 else window(outroStart)
             if (intro == null && outro == null) return null
@@ -204,39 +235,44 @@ class AcousticSignatureExtractor @Inject constructor(
     }
 
     // Refined edge records are intentionally separate from AutoMix's original cache.
-    private fun precisionKey(key: String, intro: Boolean) = "$key|neuralmix-precision-v1-${if (intro) "intro" else "outro"}"
+    private fun precisionKey(key: String, intro: Boolean) = "$key|neuralmix-precision-v2-${if (intro) "intro" else "outro"}"
 
-    fun neuralIncomingSignature(key: String): AcousticSignature? {
-        val base = incomingSignature(key)
-        val precise = store.get(precisionKey(key, true)) ?: return base
-        return if (base == null) precise else if (kotlin.math.abs(base.durationMs - precise.durationMs) < 500L)
-            precise.copy(vocals = base.vocals ?: precise.vocals, outro = base.outro ?: precise.outro) else base
+    private fun selectedEdge(key: String, intro: Boolean): AcousticSignature? {
+        val base = if (intro) incomingSignature(key) else store.get(outroKey(key))
+        val precise = store.get(precisionKey(key, intro))
+        return NeuralPrecision.selectEdge(base, precise, intro, WINDOW_MS, PRECISION_WINDOW_MS)
     }
 
-    fun neuralOutgoingSignature(key: String): AcousticSignature? {
-        val edge = signature(key)?.takeIf { it.outro != null } ?: store.get(outroKey(key))
-        val cachedIntro = incomingSignature(key)?.takeIf { intro -> edge != null && kotlin.math.abs(edge.durationMs - intro.durationMs) < 500L }
-        val base = if (edge != null && cachedIntro != null &&
-            ((edge.intro == null && cachedIntro.intro != null) || (edge.vocals == null && cachedIntro.vocals != null)))
-            edge.copy(intro = edge.intro ?: cachedIntro.intro, vocals = edge.vocals ?: cachedIntro.vocals) else edge
-        val precise = store.get(precisionKey(key, false)) ?: return base
-        return if (base == null) precise else if (kotlin.math.abs(base.durationMs - precise.durationMs) < 500L)
-            precise.copy(vocals = base.vocals ?: precise.vocals, intro = base.intro ?: precise.intro) else base
+    fun neuralIncomingSignature(key: String): AcousticSignature? = selectedEdge(key, true)?.let { edge ->
+        // Use only independently validated current opposite-edge evidence, never
+        // the other window captured by an old precision snapshot.
+        val other = selectedEdge(key, false)?.takeIf { kotlin.math.abs(it.durationMs - edge.durationMs) < 500L }
+        edge.copy(outro = other?.outro, outroRhythm = other?.outroRhythm,
+            vocals = edge.vocals ?: other?.vocals)
+    }
+
+    fun neuralOutgoingSignature(key: String): AcousticSignature? = selectedEdge(key, false)?.let { edge ->
+        val other = selectedEdge(key, true)?.takeIf { kotlin.math.abs(it.durationMs - edge.durationMs) < 500L }
+        edge.copy(intro = other?.intro, introRhythm = other?.introRhythm,
+            vocals = edge.vocals ?: other?.vocals)
     }
 
     /** At most one targeted longer edge decode per request. A worse estimate never replaces the original. */
     fun requestPrecision(key: String, track: PlayableTrack, input: AnalysisInput, intro: Boolean): String? {
         val storageKey = precisionKey(key, intro)
-        if (store.get(storageKey) != null || recentlyFailed(storageKey)) return null
+        if (storageKey in inFlight) return storageKey
+        if (store.get(storageKey)?.let { NeuralPrecision.validEdge(it, intro, PRECISION_WINDOW_MS) } == true ||
+            recentlyFailed(storageKey)) return null
         val base = if (intro) neuralIncomingSignature(key) else neuralOutgoingSignature(key) ?: incomingSignature(key)
         val edge = if (intro) base?.intro else base?.outro
         if (!NeuralPrecision.needsRefinement(edge?.grid)) return null
         if (!inFlight.add(storageKey)) return storageKey
-        scope.launch {
+        launchAnalysis(storageKey, neural = true) {
             try {
                 val refined = decodeLock.withLock {
                     withTimeoutOrNull(PRECISION_TIMEOUT_MS) {
                         PcmWindowDecoder(input).use { decoder ->
+                            if (!intro && decoder.durationMs <= 0L) return@withTimeoutOrNull null
                             val duration = decoder.durationMs.takeIf { it > 0 } ?: track.durationMs ?: return@withTimeoutOrNull null
                             if (duration <= WINDOW_MS || (base != null && kotlin.math.abs(base.durationMs - duration) >= 500L)) return@withTimeoutOrNull null
                             val start = if (intro) 0L else (duration - PRECISION_WINDOW_MS).coerceAtLeast(0L)
@@ -246,8 +282,8 @@ class AcousticSignatureExtractor @Inject constructor(
                             if (!NeuralPrecision.coversEdge(analysis, duration, PRECISION_WINDOW_MS, intro)) return@withTimeoutOrNull null
                             if (!NeuralPrecision.improves(edge?.grid, analysis.grid)) return@withTimeoutOrNull null
                             AcousticSignature(key = storageKey, durationMs = duration,
-                                intro = if (intro) analysis else base?.intro,
-                                outro = if (intro) base?.outro else analysis,
+                                intro = if (intro) analysis else null,
+                                outro = if (intro) null else analysis,
                                 vocals = base?.vocals)
                         }
                     }
@@ -258,8 +294,6 @@ class AcousticSignatureExtractor @Inject constructor(
                 if (error is kotlinx.coroutines.CancellationException) throw error
                 failed[storageKey] = SystemClock.elapsedRealtime()
                 Log.w(TAG, "NeuralMix precision decode failed", error)
-            } finally {
-                inFlight -= storageKey
             }
         }
         return storageKey

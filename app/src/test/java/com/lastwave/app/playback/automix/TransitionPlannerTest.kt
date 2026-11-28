@@ -317,4 +317,12 @@ class TransitionPlannerTest {
         assertTrue(check.hidesEntry)
         assertTrue(check.known)
     }
+    @Test fun neuralMixDoesNotUseAnOutroFromADifferentLengthEdit() {
+        val out = outSig(beatOutro).copy(durationMs = outDuration + 5_000L)
+        val result = plan(out, inSig(beatIntro), AutoMixSettings(neuralMixEnabled = true))
+        assertTrue(result is MixBypass)
+        assertTrue((result as MixBypass).reason.contains("duration"))
+        assertTrue(plan(out, inSig(beatIntro)) is MixPlan)
+    }
+
 }

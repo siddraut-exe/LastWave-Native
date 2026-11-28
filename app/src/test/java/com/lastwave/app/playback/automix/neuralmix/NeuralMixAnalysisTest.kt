@@ -82,4 +82,45 @@ class NeuralMixAnalysisTest {
         assertTrue(aligned > shifted)
         assertNull(CueRhythm.compare(List(40) { 0 }, 0, 0.0, bands, 0, 0.0, 1.0, 2000.0))
     }
+    @Test fun precisionReadDoesNotOverrideNewerBetterBase() {
+        val base = signature(intro = window(120f, 0.94f)).copy(key = "base")
+        val precise = signature(intro = window(121f, 0.7f).copy(endMs = 56_000L)).copy(key = "precise")
+        assertEquals(base, NeuralPrecision.selectEdge(base, precise, true, 40_000L, 56_000L))
+    }
+    @Test fun precisionReadAcceptsBetterGridAndPreservesVocals() {
+        val base = signature(intro = window(120f, 0.45f)).copy(key = "base", vocals = listOf(VocalSpan(1_000, 2_000)))
+        val precise = signature(intro = window(121f, 0.9f).copy(endMs = 56_000L)).copy(key = "precise")
+        val result = requireNotNull(NeuralPrecision.selectEdge(base, precise, true, 40_000L, 56_000L))
+        assertEquals("precise", result.key)
+        assertEquals(base.vocals, result.vocals)
+    }
+    @Test fun rejectInvalidOrDifferentDurationPrecisionRecords() {
+        val base = signature(intro = window(120f, 0.45f))
+        val precise = signature(intro = window(121f, 0.9f).copy(endMs = 56_000L))
+        assertEquals(base, NeuralPrecision.selectEdge(base, precise.copy(durationMs = 250_000L), true, 40_000L, 56_000L))
+        assertEquals(base, NeuralPrecision.selectEdge(base, precise.copy(intro = precise.intro!!.copy(endMs = 30_000L)), true, 40_000L, 56_000L))
+        assertNull(NeuralPrecision.selectEdge(base.copy(intro = base.intro!!.copy(endMs = 20_000L)), null, true, 40_000L, 56_000L))
+        assertEquals(precise, NeuralPrecision.selectEdge(null, precise, true, 40_000L, 56_000L))
+    }
+    @Test fun veryShortEdgesCannotPassWithOnlyTinySample() {
+        val edge = window(120f).copy(endMs = 100L)
+        assertFalse(NeuralPrecision.coversEdge(edge, 1_000L, 40_000L, true))
+    }
+    @Test fun recordingIdentitySeparatesLocalFilesAndFileRevisions() {
+        val first = NeuralSourceIdentity.key("file", "local:artist_title", "file:///a.flac", "same", 500, 1)
+        val second = NeuralSourceIdentity.key("file", "local:artist_title", "file:///b.flac", "same", 500, 1)
+        val revised = NeuralSourceIdentity.key("file", "local:artist_title", "file:///a.flac", "same", 500, 2)
+        assertTrue(first != second)
+        assertTrue(first != revised)
+    }
+    @Test fun providerKeysSurviveUrlRenewalButUnknownDirectUrlsDoNotCollide() {
+        val first = NeuralSourceIdentity.key("https", "rendition", "https://example.invalid/a?token=one", "same")
+        val second = NeuralSourceIdentity.key("https", "rendition", "https://example.invalid/a?token=two", "same")
+        assertEquals(first, second)
+        assertFalse(first.contains("token"))
+        assertTrue(first != NeuralSourceIdentity.key("https", "other-rendition", "https://example.invalid/a", "same"))
+        assertTrue(NeuralSourceIdentity.key("https", null, "https://example.invalid/a", "same") !=
+            NeuralSourceIdentity.key("https", null, "https://example.invalid/b", "same"))
+    }
+
 }

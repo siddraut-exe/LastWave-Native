@@ -36,4 +36,13 @@ class NeuralDjScheduleTest {
     @Test fun scoreHasNoBeatLockBonusOrEvidenceRejection() {
         assertEquals(24.0, NeuralDjSchedule.rank(CompatibilityScore(24.0, 0.4, mapOf("harmonic" to 0.6)))!!, 1e-9)
     }
+    @Test fun sameItemSeekNeverInvalidatesTheScan() {
+        // Lyric tap, scrub and 10s skip all land back on the currently playing item.
+        assertFalse(NeuralDjSchedule.seekChangedTrack(3, 3))
+        assertFalse(NeuralDjSchedule.seekChangedTrack(0, 0))
+    }
+    @Test fun crossItemSeekInvalidatesTheScan() {
+        assertTrue(NeuralDjSchedule.seekChangedTrack(3, 4))
+        assertTrue(NeuralDjSchedule.seekChangedTrack(5, 0))
+    }
 }

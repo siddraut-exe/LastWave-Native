@@ -119,12 +119,17 @@ data class DeckBlendTelemetry(
     val noMixReason: String? = null,
     /** True after a natural track advance with no overlap; never mark it MIX_COMPLETED. */
     val noMixCompleted: Boolean = false,
+    /** Clock agreement is measured independently of the planned beat-lock style. */
+    val beatClockAligned: Boolean = false,
+    val beatLockLost: Boolean = false,
 ) {
     val isNeuralMix: Boolean get() = engine == MixEngine.NEURALMIX || view?.neuralMode == true
     val mixName: String get() = if (isNeuralMix) "NeuralMix" else "AutoMix"
 
     val mixStatusLabel: String get() = when {
         isNeuralMix && noMixReason != null -> "NeuralMix didn’t mix"
+        isNeuralMix && beatLockLost -> "NeuralMix · Beat lock lost"
+        isNeuralMix && phase == BlendPhase.MIX_COMPLETED && activeTransitionStyle == TransitionStyle.HARMONIC_BEATMIX && !beatClockAligned -> "NeuralMix · Beat lock unverified"
         isNeuralMix && phase == BlendPhase.MIX_COMPLETED && activeTransitionStyle != TransitionStyle.HARMONIC_BEATMIX -> "NeuralMix · Not beat-mixed"
         isNeuralMix && (phase == BlendPhase.ARMED || phase == BlendPhase.BLENDING) && activeTransitionStyle != TransitionStyle.HARMONIC_BEATMIX -> "NeuralMix · Fade"
         else -> mixName

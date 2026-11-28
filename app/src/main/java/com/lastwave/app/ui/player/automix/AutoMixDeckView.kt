@@ -92,18 +92,12 @@ internal fun AutoMixDeckView(
                 }
                 if (view.neuralMode) {
                     Text("NeuralMix Studio · ${view.techniqueName}", color = StudioContent, style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        view.neuralScore?.let { "Compatibility ${it.toInt()}% • Evidence ${((view.neuralCoverage ?: 0.0) * 100).toInt()}%" }
-                            ?: "Compatibility unavailable",
-                        color = StudioContent.copy(alpha = 0.8f),
-                        style = MaterialTheme.typography.labelMedium,
-                    )
+                    val outBpm = view.outgoing.bpm
+                    val inBpm = view.incoming.bpm
+                    Text(if (outBpm != null && inBpm != null)
+                        "${"%.2f".format(outBpm)} → ${"%.2f".format(inBpm)} BPM · Δ ${"%.2f".format(kotlin.math.abs(outBpm - inBpm))}"
+                        else "Tempo evidence unavailable", color = StudioContent.copy(alpha = 0.8f), style = MaterialTheme.typography.labelMedium)
                     view.neuralReason?.let { Text(it, color = StudioContent.copy(alpha = 0.8f), style = MaterialTheme.typography.labelSmall) }
-                    Text(listOf("tempo" to 40, "harmonic" to 40, "phrasing" to 20).joinToString(" • ") { (key, weight) ->
-                        val points = view.neuralComponents[key]?.let { "%.1f".format(it * weight) } ?: "—"
-                        "${key.replaceFirstChar { it.uppercase() }} $points/$weight"
-                    },
-                        color = StudioContent.copy(alpha = 0.8f), style = MaterialTheme.typography.labelSmall)
                     Text("Tempo ×${"%.3f".format(view.tempoRatio)} • ${view.bars?.let { "${it * 4} beats • " }.orEmpty()}${view.overlapMs / 1000.0}s",
                         color = StudioContent.copy(alpha = 0.8f), style = MaterialTheme.typography.labelMedium)
                 }

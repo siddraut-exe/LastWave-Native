@@ -28,6 +28,8 @@ enum class TransitionStyle {
 enum class MixShape {
     /** Constant-power crossfade. */
     EQUAL_POWER,
+    CINEMATIC,
+    SILK_FADE,
     /**
      * DJ blend around a mid-point bass swap: the incoming deck rises (bass
      * cut) while the outgoing one holds, then the outgoing (bass cut) falls
@@ -82,6 +84,8 @@ data class MixView(
     val neuralReason: String? = null,
 ) {
     val techniqueName: String get() = when (shape) {
+        MixShape.CINEMATIC -> "Cinematic Blend"
+        MixShape.SILK_FADE -> "Silk Fade"
         MixShape.BASS_SWAP -> if (style == TransitionStyle.HARMONIC_BEATMIX) "Bass Swap" else "Bass fade"
         MixShape.FILTER_FADE -> "Filter Fade"
         MixShape.ECHO_OUT -> "Echo Out"

@@ -454,7 +454,6 @@ fun SettingsScreen(
     var showHiResStartDialog by remember { mutableStateOf(false) }
     var showEqSheet by remember { mutableStateOf(false) }
     var showNeuralSheet by remember { mutableStateOf(false) }
-    var showNeuralQuality by remember { mutableStateOf(false) }
     val hfSettings by viewModel.autoMixSettings.collectAsStateWithLifecycle()
     var showAutoEq by remember { mutableStateOf(false) }
     var showSeekbarStyleDialog by remember { mutableStateOf(false) }
@@ -933,7 +932,7 @@ fun SettingsScreen(
                                 title = "NeuralMix",
                                 subtitle = when {
                                     misc.isBitPerfectEnabled -> "Unavailable while Bit-Perfect is enabled"
-                                    hfSettings.neuralMixEnabled -> "Selected • Compatibility-aware transitions"
+                                    hfSettings.neuralMixEnabled -> "Selected • Tempo-driven cinematic transitions"
                                     else -> "Adaptive mixing • Experimental"
                                 },
                                 checked = hfSettings.neuralMixEnabled && !misc.isBitPerfectEnabled,
@@ -952,7 +951,7 @@ fun SettingsScreen(
                                     iconContainer = MaterialTheme.colorScheme.primaryContainer,
                                     iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
                                     title = "NeuralMix settings",
-                                    subtitle = "Intelligent DJ, bass, vocals and analysis quality",
+                                    subtitle = "Mixing style, blend length and audio refinement",
                                     onClick = { showNeuralSheet = true },
                                     position = position,
                                 )
@@ -2760,54 +2759,34 @@ fun SettingsScreen(
     // Match the Equalizer's native sheet navigation rather than cycling a hidden value.
     if (showNeuralSheet && hfSettings.neuralMixEnabled && !misc.isBitPerfectEnabled && mixingConflict == null) {
         ModalBottomSheet(
-            onDismissRequest = { showNeuralSheet = false; showNeuralQuality = false },
+            onDismissRequest = { showNeuralSheet = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         ) {
             Column(
                 modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 32.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                Text(if (showNeuralQuality) "DJ analysis quality" else "NeuralMix", style = MaterialTheme.typography.headlineSmall)
-                if (showNeuralQuality) {
-                    com.lastwave.app.playback.automix.api.ThermalProfile.entries.forEach { profile ->
-                        val (name, description) = when (profile) {
-                            com.lastwave.app.playback.automix.api.ThermalProfile.ECO -> "Efficient" to "Check up to 50 queued tracks; up to 5 fresh attempts when no strong mix is ready."
-                            com.lastwave.app.playback.automix.api.ThermalProfile.BALANCED -> "Balanced" to "Check up to 100 queued tracks; up to 10 fresh attempts within the available time."
-                            com.lastwave.app.playback.automix.api.ThermalProfile.PERFORMANCE -> "Maximum" to "Check up to 200 queued tracks; up to 16 fresh attempts within the available time."
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth().clickable { viewModel.setNeuralQuality(profile) }.padding(vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            RadioButton(selected = hfSettings.neuralQuality == profile, onClick = { viewModel.setNeuralQuality(profile) })
-                            Column(Modifier.weight(1f)) {
-                                Text(name, style = MaterialTheme.typography.titleMedium)
-                                Text(description, style = MaterialTheme.typography.bodySmall)
-                            }
-                        }
+                Text("NeuralMix", style = MaterialTheme.typography.headlineSmall)
+                NeuralMixSheetToggle("Intelligent Queue", "Choose the closest BPM from the next 10 songs. Other tracks keep their order.", hfSettings.intelligentDjEnabled, viewModel::setIntelligentDjEnabled)
+                Text("Mixing style", style = MaterialTheme.typography.titleMedium)
+                com.lastwave.app.playback.automix.api.NeuralTransitionStyle.entries.forEach { style ->
+                    Row(Modifier.fillMaxWidth().clickable { viewModel.setNeuralStyle(style) }, verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(selected = hfSettings.neuralStyle == style, onClick = { viewModel.setNeuralStyle(style) })
+                        Text(style.label, style = MaterialTheme.typography.bodyLarge)
                     }
-                    TextButton(onClick = { showNeuralQuality = false }) { Text("Back to NeuralMix") }
-                } else {
-                    NeuralMixSheetToggle("Intelligent DJ", "Analyze from playback start, then rank by tempo (40), harmony (40), phrasing (20). Bass breaks genuine ties only. No track is removed for a low score. Applies to the active queue, including playlists; saved playlist order is unchanged. Turn off normal shuffle for NeuralMix ordering.", hfSettings.intelligentDjEnabled, viewModel::setIntelligentDjEnabled)
-                    NeuralMixSheetToggle("Optimize all playback queues", "Include search, normal queues and saved playlists. Off limits optimization to automatic radio additions.", hfSettings.neuralAllQueues, viewModel::setNeuralAllQueues)
-                    Text("One next track", style = MaterialTheme.typography.titleMedium)
-                    Text("NeuralMix starts analysis as playback begins, promotes only the best measured candidate and prefers a phrase-aligned fade when supported. All other tracks retain their order.", style = MaterialTheme.typography.bodySmall)
-                    NeuralMixSheetToggle("Smart bass exchange", "Reduce bass overlap during NeuralMix transitions.", hfSettings.neuralBass, viewModel::setNeuralBass)
-                    NeuralMixSheetToggle("Vocal protection", "Use synced lyrics to reduce overlapping vocal lines when available.", hfSettings.neuralVocals, viewModel::setNeuralVocals)
-                    SettingsActionCard(
-                        icon = QualityGlyphs.AutoMix,
-                        iconContainer = MaterialTheme.colorScheme.primaryContainer,
-                        iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
-                        title = "DJ analysis quality",
-                        subtitle = when (hfSettings.neuralQuality.name) {
-                            "ECO" -> "Efficient"
-                            "PERFORMANCE" -> "Maximum"
-                            else -> "Balanced"
-                        },
-                        onClick = { showNeuralQuality = true },
-                    )
-                    Text("The queue shows real analysis progress and verified priority tracks. Unsupported streams or uncertain rhythms keep a safe fallback. Normal shuffle, repeat-one, Cast and Bit-Perfect suspend DJ optimization.", style = MaterialTheme.typography.bodySmall)
                 }
+                Text("Blend length", style = MaterialTheme.typography.titleMedium)
+                listOf(8 to "Short", 16 to "Balanced", 32 to "Long", 64 to "Extended").forEach { (beats, name) ->
+                    Row(Modifier.fillMaxWidth().clickable { viewModel.setNeuralBlendBeats(beats) }, verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(selected = hfSettings.neuralBlendBeats == beats, onClick = { viewModel.setNeuralBlendBeats(beats) })
+                        Text("$name · $beats beats", style = MaterialTheme.typography.bodyLarge)
+                    }
+                }
+                Text("Longer blends are shortened when tempo, beat timing or available audio require it.", style = MaterialTheme.typography.bodySmall)
+                NeuralMixSheetToggle("Dynamic bass exchange", "Transfer the low end smoothly between decks.", hfSettings.neuralBass, viewModel::setNeuralBass)
+                NeuralMixSheetToggle("Smooth tempo restoration", "Gradually return to the incoming track's original tempo.", hfSettings.neuralSmoothRestore, viewModel::setNeuralSmoothRestore)
+                TextButton(onClick = { viewModel.resetNeuralTempoSettings() }) { Text("Reset to recommended settings") }
+                Text("40-second outro · 30-second intros · next 10 songs. Beat synchronization and pitch preservation are automatic when feasible.", style = MaterialTheme.typography.bodySmall)
             }
         }
     }

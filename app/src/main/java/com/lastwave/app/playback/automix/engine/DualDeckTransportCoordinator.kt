@@ -64,6 +64,7 @@ class DualDeckTransportCoordinator @Inject constructor(
         val nextItem: MediaItem?,
         val positionMs: Long,
         val durationMs: Long,
+        val neuralSelectionPending: Boolean = false,
     )
 
     private class Session(
@@ -172,19 +173,14 @@ class DualDeckTransportCoordinator @Inject constructor(
     fun intelligentDjActive(): Boolean = settings.neuralMixEnabled && settings.intelligentDjEnabled && !bitPerfectRequested && !hardwareBypass && !jamActive
 
     fun cancelDjAnalysis() = analyzer.cancelNeuralWork()
+    fun cancelUnusedDjAnalysis(outKey: String, inKey: String?) = analyzer.cancelUnusedTempoWork(outKey, inKey)
 
     fun resetNeuralTimingForSeek() {
         if (neuralMixSelected() && session == null) resetPlan()
     }
 
-    fun djAllQueues(): Boolean = settings.neuralAllQueues
+    fun djAllQueues(): Boolean = true
     fun djPriorityLimit(): Int = if (intelligentDjActive()) 1 else 0
-
-    fun freshDjLimit(): Int = if (!intelligentDjActive()) 0 else when (settings.neuralQuality) {
-        com.lastwave.app.playback.automix.api.ThermalProfile.ECO -> 3
-        com.lastwave.app.playback.automix.api.ThermalProfile.BALANCED -> 5
-        com.lastwave.app.playback.automix.api.ThermalProfile.PERFORMANCE -> 8
-    }
 
     fun requestDjAnalysis(track: PlayableTrack, item: MediaItem, input: AnalysisInput, introOnly: Boolean = false): String? {
         if (!intelligentDjActive()) return null
@@ -192,15 +188,14 @@ class DualDeckTransportCoordinator @Inject constructor(
         if (introOnly) analyzer.requestIntro(key, track, input) else analyzer.requestOutro(key, track, input)
         return key
     }
-
     fun djAnalysisSettled(key: String, introOnly: Boolean = false): Boolean =
         if (introOnly) analyzer.isIntroSettled(key) else analyzer.isOutroSettled(key)
-    fun djPrecisionSettled(key: String): Boolean = analyzer.isPrecisionSettled(key)
-    fun djAnalysisStatus(key: String, introOnly: Boolean = false): String =
-        if ((if (introOnly) analyzer.neuralIncomingSignature(key) else analyzer.neuralOutgoingSignature(key)) != null) "available"
-        else if (introOnly) analyzer.status(key, true) else analyzer.outroStatus(key)
+    fun djBpm(item: MediaItem, intro: Boolean): Float? {
+        val key = neuralAnalysisKey(item)
+        val edge = if (intro) analyzer.neuralIncomingSignature(key)?.intro else analyzer.neuralOutgoingSignature(key)?.outro
+        return com.lastwave.app.playback.automix.neuralmix.TempoSelection.measuredBpm(edge?.grid)
+    }
 
-    /** Pure plan preview; does not start, seek or arm either player. Main-thread caller. */
     suspend fun djPreviewPlan(outgoing: MediaItem, incoming: MediaItem, durationMs: Long, positionMs: Long): MixPlan? {
         val snapshot = settings
         return withContext(Dispatchers.IO) {
@@ -210,33 +205,6 @@ class DualDeckTransportCoordinator @Inject constructor(
                 durationMs, inc.durationMs, out, inc, snapshot, 1f, 1f,
                 earliestOutCueMs = positionMs + 2_000L)) as? MixPlan
         }
-    }
-
-    fun requestDjPrecision(track: PlayableTrack, item: MediaItem, input: AnalysisInput, intro: Boolean): String? {
-        if (!intelligentDjActive()) return null
-        return analyzer.requestPrecision(neuralAnalysisKey(item), track, input, intro)
-    }
-
-    /** Cache reads only; called off main, independently of the playback planner. */
-    fun djCandidateScore(outgoing: MediaItem, incoming: MediaItem): com.lastwave.app.playback.automix.neuralmix.CompatibilityScore? {
-        val outKey = neuralAnalysisKey(outgoing)
-        val out = analyzer.neuralOutgoingSignature(outKey) ?: analyzer.neuralIncomingSignature(outKey) ?: return null
-        val inc = analyzer.neuralIncomingSignature(neuralAnalysisKey(incoming)) ?: return null
-        return com.lastwave.app.playback.automix.neuralmix.SignatureCompatibility.compare(out, inc)
-    }
-
-    /** Approximate discovery only. The actual stream is resolved and rescored before moving it. */
-    fun djRecordingHint(outgoing: MediaItem, track: PlayableTrack): Double? {
-        val outKey = neuralAnalysisKey(outgoing)
-        val out = analyzer.neuralOutgoingSignature(outKey) ?: analyzer.neuralIncomingSignature(outKey) ?: return null
-        val inc = analyzer.recordingHint(track) ?: return null
-        return com.lastwave.app.playback.automix.neuralmix.SignatureCompatibility.compare(out, inc)?.score
-    }
-
-    fun djBassTie(outgoing: MediaItem, incoming: MediaItem): Double? {
-        val out = analyzer.neuralOutgoingSignature(neuralAnalysisKey(outgoing)) ?: return null
-        val inc = analyzer.neuralIncomingSignature(neuralAnalysisKey(incoming)) ?: return null
-        return com.lastwave.app.playback.automix.neuralmix.SignatureCompatibility.bassTie(out, inc)
     }
 
     fun setBaseVolume(volume: Float) {
@@ -304,6 +272,7 @@ class DualDeckTransportCoordinator @Inject constructor(
             return
         }
         val neural = settings.neuralMixEnabled
+        if (neural && tick.neuralSelectionPending) { resetPlan(); return }
         val outKey = if (neural) neuralAnalysisKey(currentItem) else analysisKey(currentItem)
         val inKey = if (neural) neuralAnalysisKey(nextItem) else analysisKey(nextItem)
         val pair = "$outKey>$inKey"
@@ -454,8 +423,8 @@ class DualDeckTransportCoordinator @Inject constructor(
                 treble = EqAutomation(plan.cueOutMs * 1000, 1f, 0f, ramp),
             )
             inSink?.eq?.schedule(
-                bass = EqAutomation(plan.cueInMs * 1000, 0f, 1f, ramp),
-                treble = EqAutomation(plan.cueInMs * 1000, 0f, 1f, ramp),
+                bass = EqAutomation(plan.cueInMs * 1000, 0f, 1f, (ramp * plan.tempoRatio).toLong()),
+                treble = EqAutomation(plan.cueInMs * 1000, 0f, 1f, (ramp * plan.tempoRatio).toLong()),
             )
         }
         if (plan.shape == MixShape.ECHO_OUT) {
@@ -531,7 +500,11 @@ class DualDeckTransportCoordinator @Inject constructor(
             lock?.update(outgoing, incoming, progress)
             if (lock?.clockAligned == true) clockAligned = true
             val (outGain, inGain) = MixCurve.gains(progress, active.plan.shape)
-            val trim = level.correction(progress, if (outgoingDone) 0f else outGain, inGain)
+            val suggestedTrim = level.correction(progress, if (outgoingDone) 0f else outGain, inGain)
+            // NeuralMix's two independent output paths have no shared PCM limiter.
+            // Cap their nominal summed gain, including level correction, at unity.
+            val sum = (if (outgoingDone) 0f else outGain) + inGain
+            val trim = if (active.plan.neuralMode && sum > 0f) minOf(suggestedTrim, 1f / sum) else suggestedTrim
             outgoing.volume = if (outgoingDone) 0f else (outGain * trim * baseVolume).coerceAtMost(1f)
             incoming.volume = (inGain * trim * baseVolume).coerceAtMost(1f)
             _telemetry.update { it.copy(blendProgress = progress,
@@ -541,7 +514,7 @@ class DualDeckTransportCoordinator @Inject constructor(
                 handOver(active)
             }
             // A deck that never starts must not hold the queue forever.
-            val overdue = elapsed > active.plan.overlapMs / active.plan.tempoRatio + LOCK_LEAD_MS + WATCHDOG_SLACK_MS
+            val overdue = elapsed > (if (active.plan.neuralMode) active.plan.overlapMs.toDouble() else active.plan.overlapMs / active.plan.tempoRatio.toDouble()) + LOCK_LEAD_MS + WATCHDOG_SLACK_MS
             if (overdue && progress < 1f && active.plan.neuralMode) {
                 Log.w(TAG, "NeuralMix transition stalled; recovering playback")
                 endTransition()
@@ -647,9 +620,13 @@ class DualDeckTransportCoordinator @Inject constructor(
             runCatching { deck.playbackParameters = target }
             return
         }
+        if (neural && !settings.neuralSmoothRestore) {
+            runCatching { deck.playbackParameters = target }
+            return
+        }
         tempoOwned = deck to target
         tempoRestore = scope.launch {
-            val steps = if (neural) 60 else GLIDE_STEPS
+            val steps = if (neural) 80 else GLIDE_STEPS
             for (step in 1..steps) {
                 delay(GLIDE_STEP_MS)
                 val t = step.toFloat() / steps
@@ -884,7 +861,8 @@ class DualDeckTransportCoordinator @Inject constructor(
                 badSinceMs = 0L
             }
             val correction = if (abs(smoothed) < DEADBAND_MS) 0.0 else (-smoothed / CORRECTION_HORIZON_MS).coerceIn(-MAX_NUDGE, MAX_NUDGE)
-            setSpeed(incoming, (plan.tempoRatio * (1.0 + correction)).toFloat())
+            val requested = (plan.tempoRatio * (1.0 + correction)).toFloat()
+            setSpeed(incoming, if (plan.neuralMode) requested.coerceIn(0.92f, 1.08f) else requested)
         }
 
         /**

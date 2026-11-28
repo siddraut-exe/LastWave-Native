@@ -638,7 +638,6 @@ internal fun QueuePanel(
                 val position = groupPositionFor(index, state.queue.size)
                 val inNeuralGroup = neuralMode && index in state.currentIndex..neuralEnd
                 val firstNeural = inNeuralGroup && isCurrent
-                val neuralScore = if (neuralStateMatches && neuralKeys[index] !in duplicateNeuralKeys) neuralQueue.scores[neuralKeys[index]] else null
                 val verifiedNext = inNeuralGroup && !isCurrent && neuralStateMatches && neuralQueue.committed &&
                     index == state.currentIndex + 1 && neuralQueue.priorityKeys.firstOrNull() == neuralKeys[index]
                 val originalPosition = if (neuralStateMatches && neuralKeys[index] !in duplicateNeuralKeys) neuralQueue.originalPositions[neuralKeys[index]] else null
@@ -700,9 +699,12 @@ internal fun QueuePanel(
                                     fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.weight(1f))
                                 if (neuralStateMatches && neuralQueue.total > 0) Text(
-                                    "${neuralQueue.examined}/${neuralQueue.total} scored",
+                                    "${neuralQueue.attempted}/${neuralQueue.total} checked · ${neuralQueue.examined} BPM",
                                     style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurface,
                                 )
+                            }
+                            if (neuralStateMatches) neuralQueue.outgoingBpm?.let { bpm ->
+                                Text("Outro ${"%.2f".format(bpm)} BPM", style = MaterialTheme.typography.labelMedium)
                             }
                             Text(neuralStatus, style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -797,12 +799,12 @@ internal fun QueuePanel(
                                             Text(label + movement, style = MaterialTheme.typography.labelSmall,
                                                 color = if (verifiedNext) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.primary,
                                                 fontWeight = if (verifiedNext) FontWeight.Bold else FontWeight.Medium)
-                                            Text(neuralScore?.let { "${"%.1f".format(it.score)}% · evidence ${(it.coverage * 100).roundToInt()}%" +
-                                                (neuralQueue.bassTies[neuralKeys[index]]?.let { bass -> " · Bass ${(bass * 100).roundToInt()}%" } ?: "") } ?: "Awaiting analysis",
-                                                style = MaterialTheme.typography.labelSmall, color = if (verifiedNext) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onSurfaceVariant)
-                                            if (neuralScore != null) Box(Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(3.dp)).background(MaterialTheme.colorScheme.outlineVariant)) {
-                                                Box(Modifier.fillMaxWidth((neuralScore.score / 100.0).toFloat().coerceIn(0f, 1f)).height(3.dp).background(MaterialTheme.colorScheme.primary))
-                                            }
+                                            val outgoing = neuralQueue.outgoingBpm
+                                            val incoming = neuralQueue.selectedBpm
+                                            Text(if (outgoing != null && incoming != null)
+                                                "${"%.2f".format(incoming)} BPM · Δ ${"%.2f".format(kotlin.math.abs(outgoing - incoming))} BPM"
+                                                else "BPM unavailable", style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onTertiaryContainer)
                                         }
                                     }
                                     IconButton(

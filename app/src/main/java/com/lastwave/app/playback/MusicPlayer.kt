@@ -393,8 +393,7 @@ class MusicPlayer @Inject constructor(
 
     private fun neuralQueueStatus(stage: String, examined: Int = 0, total: Int = 0,
                                   priority: List<String> = emptyList(), committed: Boolean = false,
-                                  scores: Map<String, com.lastwave.app.playback.automix.neuralmix.CompatibilityScore> = emptyMap(),
-                                  bassTies: Map<String, Double> = emptyMap()) {
+                                  outgoingBpm: Float? = null, selectedBpm: Float? = null, attempted: Int = 0) {
         val key = player.currentMediaItem?.toPlayableTrack()?.let(::neuralSongKey)
         // No per-tick list walk: snapshot positions only on a new queue/cycle or scan.
         val previous = _neuralQueueState.value
@@ -411,7 +410,7 @@ class MusicPlayer @Inject constructor(
         _neuralQueueState.value = com.lastwave.app.playback.automix.neuralmix.NeuralQueueState(
             key, stage, examined, total, neuralOriginalPositions.toMap(), priority, committed,
             previewDepth = autoMixCoordinator.get().djPriorityLimit().coerceAtLeast(0),
-            scores = scores, bassTies = bassTies,
+            outgoingBpm = outgoingBpm, selectedBpm = selectedBpm, attempted = attempted,
         )
     }
 
@@ -2414,6 +2413,8 @@ class MusicPlayer @Inject constructor(
                                     nextItem = nextItem,
                                     positionMs = runCatching { player.currentPosition }.getOrDefault(pos).coerceAtLeast(0L),
                                     durationMs = player.duration.takeIf { it > 0L } ?: 0L,
+                                    neuralSelectionPending = neuralDjJob?.isActive == true &&
+                                        com.lastwave.app.playback.automix.neuralmix.NeuralDjSchedule.canContinue(player.currentPosition, neuralDjDuration()),
                                 ),
                             )
                             if (updateCrossfade(pos)) {
@@ -5244,7 +5245,6 @@ class MusicPlayer @Inject constructor(
         val blocked = when {
             !coordinator.intelligentDjActive() -> "DJ disabled or audio route blocked"
             neuralQueueLocked -> "Queue locked by user"
-            !coordinator.djAllQueues() && !radioQueueActive -> "Automatic-only scope · waiting for radio"
             bitPerfectEnabled || isCasting || exclusiveUsbOutput.isActive() || internalDirectOutput.isActive() -> "Direct audio or Cast active"
             player.shuffleModeEnabled -> "Turn off normal shuffle for NeuralMix ordering"
             player.repeatMode == Player.REPEAT_MODE_ONE -> "Repeat one enabled"
@@ -5258,6 +5258,9 @@ class MusicPlayer @Inject constructor(
             if (neuralDjJob?.isActive == true) {
                 neuralDjJob?.cancel()
                 neuralDjAttempt = null
+                // Stop decoding when the DJ is paused/blocked, without discarding
+                // a selection already committed earlier in the track.
+                if (blocked != "Playback paused") coordinator.cancelDjAnalysis()
             }
             if (!coordinator.intelligentDjRequested()) {
                 neuralDjAttempt = null
@@ -5337,28 +5340,18 @@ class MusicPlayer @Inject constructor(
         val generation = playRequestGeneration.get()
         val revision = neuralQueueRevision
         val currentKey = com.lastwave.app.playback.automix.engine.DualDeckTransportCoordinator.neuralAnalysisKey(current)
-        val limit = coordinator.freshDjLimit()
-        val depth = coordinator.djPriorityLimit()
-        val allQueues = coordinator.djAllQueues()
-        val attempt = "$generation:$revision:$currentIndex:$currentKey:$limit:$depth:$allQueues"
+        val tempo = com.lastwave.app.playback.automix.neuralmix.TempoSelection
+        val attempt = "$generation:$revision:$currentIndex:$currentKey"
         if (neuralDjAttempt == attempt) return
-        // Intelligent DJ is explicitly enabled for the active queue, regardless of its origin.
-        // Do not cross an unavailable/non-song boundary or move the current/played prefix.
-        // Inspect a larger cached window, but freshly decode only the quality budget.
-        // This never inserts outside tracks or mutates the saved playlist.
-        val scanLimit = when (limit) { 3 -> 50; 5 -> 100; else -> 200 }
-        val upcoming = (nextIndex until minOf(player.mediaItemCount, nextIndex + scanLimit))
-            .map(player::getMediaItemAt)
-            .takeWhile { it.toPlayableTrack().mediaType == MediaType.SONG &&
-                (allQueues || neuralSongKey(it.toPlayableTrack()) in neuralRadioSongs) }
-        if (upcoming.isEmpty() || (upcoming.size == 1 && radioQueueActive && radioQueueLoadJob?.isActive == true)) {
+        val upcoming = (nextIndex until minOf(player.mediaItemCount, nextIndex + tempo.CANDIDATES))
+            .map(player::getMediaItemAt).takeWhile { it.toPlayableTrack().mediaType == MediaType.SONG }
+        if (upcoming.isEmpty() || (upcoming.size < tempo.CANDIDATES && radioQueueActive && radioQueueLoadJob?.isActive == true)) {
             neuralDjDiagnostic("Waiting for upcoming songs · current outro analysis requested")
             return
         }
         val keys = upcoming.map { neuralSongKey(it.toPlayableTrack()) }
-        val candidateMediaIds = upcoming.map { it.mediaId }
-        if (currentInput == null && coordinator.djAnalysisStatus(currentKey) != "available" &&
-            coordinator.djAnalysisStatus(currentKey, introOnly = true) != "available") {
+        val candidateMediaIds = upcoming.map { it.mediaId }.toMutableList()
+        if (currentInput == null && coordinator.djBpm(current, intro = false) == null) {
             neuralDjDiagnostic("Current stream cannot be decoded for analysis")
             return
         }
@@ -5367,7 +5360,6 @@ class MusicPlayer @Inject constructor(
         val quality = selectedStreamingQuality(latestPlaybackSettings)
         val preferLossless = latestPlaybackSettings.preferLosslessStreaming
         val budget = schedule.scanBudget(position, duration)
-        val adaptiveLimit = schedule.adaptiveLimit(limit)
         if (budget <= 0L) {
             // Should not happen: canPrepare() already guarantees a positive budget
             // for this same (position, duration) pair. Clear the attempt marker
@@ -5387,13 +5379,11 @@ class MusicPlayer @Inject constructor(
         fun valid(): Boolean {
             if (playRequestGeneration.get() != generation || neuralQueueRevision != revision ||
                 !coordinator.intelligentDjActive() || neuralQueueLocked ||
-                coordinator.djAllQueues() != allQueues || coordinator.djPriorityLimit() != depth ||
-                (!allQueues && !radioQueueActive) ||
                 isCasting || bitPerfectEnabled || exclusiveUsbOutput.isActive() || internalDirectOutput.isActive() || player !== activeDeck || hotSwapActive ||
                 coordinator.isBlending || outgoingPlayer != null || player.shuffleModeEnabled ||
                 player.repeatMode == Player.REPEAT_MODE_ONE || !player.playWhenReady ||
                 player.currentMediaItemIndex != currentIndex || player.nextMediaItemIndex != nextIndex ||
-                !schedule.canContinue(player.currentPosition, neuralDjDuration()) || coordinator.freshDjLimit() != limit ||
+                !schedule.canContinue(player.currentPosition, neuralDjDuration()) ||
                 nextIndex + keys.size > player.mediaItemCount ||
                 selectedStreamingQuality(latestPlaybackSettings) != quality ||
                 latestPlaybackSettings.preferLosslessStreaming != preferLossless) return false
@@ -5403,109 +5393,32 @@ class MusicPlayer @Inject constructor(
             if (params.speed != 1f || params.pitch != 1f) return false
             return keys.indices.all { i ->
                 val candidate = player.getMediaItemAt(nextIndex + i)
-                candidate.mediaId == candidateMediaIds[i] && neuralSongKey(candidate.toPlayableTrack()) == keys[i] &&
-                    (allQueues || keys[i] in neuralRadioSongs)
+                candidate.mediaId == candidateMediaIds[i] && neuralSongKey(candidate.toPlayableTrack()) == keys[i]
             }
         }
 
         neuralDjJob = applicationScope.launch(Dispatchers.Main.immediate) {
-            val scores = MutableList<com.lastwave.app.playback.automix.neuralmix.CompatibilityScore?>(upcoming.size) { null }
+            val bpms = MutableList<Float?>(upcoming.size) { null }
             val analysedItems = arrayOfNulls<MediaItem>(upcoming.size)
             val resolvedStreams = arrayOfNulls<ResolvedStream>(upcoming.size)
-            var fresh = 0
-            var cacheCount = 0
-            val inputByCandidate = arrayOfNulls<com.lastwave.app.playback.automix.analysis.AnalysisInput>(upcoming.size)
-            val tieScores = linkedMapOf<String, Double>()
-            val passportHints = MutableList<Double?>(upcoming.size) { null }
-            fun scoreSnapshot(): Map<String, com.lastwave.app.playback.automix.neuralmix.CompatibilityScore> =
-                scores.indices.mapNotNull { i -> scores[i]?.let { keys[i] to it } }.toMap()
-            fun status(stage: String, examined: Int) = neuralQueueStatus(stage, examined, upcoming.size, scores = scoreSnapshot())
-            fun bestIndex(): Int? = scores.indices.filter { scores[it]?.score?.isFinite() == true }
-                .maxByOrNull { scores[it]!!.score }
-            suspend fun strongPreparedMatch(): Boolean {
-                val best = bestIndex() ?: return false
-                if (!schedule.strongMatch(scores[best])) return false
-                val item = analysedItems[best] ?: return false
-                val plan = coordinator.djPreviewPlan(current, item, duration, player.currentPosition)
-                return valid() && plan?.beatLocked == true && plan.shape == com.lastwave.app.playback.automix.api.MixShape.EQUAL_POWER && (plan.bars ?: 0) >= 4
-            }
+            var attempted = 0
+            var outgoingBpm: Float? = null
+            fun status(stage: String) = neuralQueueStatus(stage, bpms.count { it != null }, upcoming.size,
+                outgoingBpm = outgoingBpm, attempted = attempted)
             try {
                 withTimeoutOrNull(budget) {
                     val outKey = if (currentInput == null) currentKey else
                         coordinator.requestDjAnalysis(currentTrack, current, currentInput) ?: return@withTimeoutOrNull
-                    while (currentInput != null && valid() && !coordinator.djAnalysisSettled(outKey)) delay(200L)
+                    while (valid() && !coordinator.djAnalysisSettled(outKey)) delay(150L)
                     if (!valid()) return@withTimeoutOrNull
-                    if (currentInput != null && remainingScanMs() >= 40_000L) {
-                        val precise = coordinator.requestDjPrecision(currentTrack, current, currentInput, intro = false)
-                        if (precise != null) {
-                            status("Refining current outro beat grid", 0)
-                            withTimeoutOrNull(22_000L) {
-                                while (valid() && !coordinator.djPrecisionSettled(precise)) delay(200L)
-                            }
-                        }
-                    }
-                    if (!valid()) return@withTimeoutOrNull
-                    if (coordinator.djAnalysisStatus(outKey) != "available") {
-                        Log.i("NeuralMixDJ", "Outgoing analysis ${coordinator.djAnalysisStatus(outKey)}; checking intro evidence")
-                        // If the true ending cannot be decoded, retain a chance to
-                        // rank by tempo/key alone. This does not authorize beat-lock.
-                        if (coordinator.djAnalysisStatus(outKey, introOnly = true) != "available" &&
-                            currentInput != null && remainingScanMs() >= 24_000L) {
-                            status("Outro unavailable · analyzing current intro for tempo/key", 0)
-                            val fallbackKey = coordinator.requestDjAnalysis(currentTrack, current, currentInput, introOnly = true)
-                            if (fallbackKey != null) withTimeoutOrNull(18_000L) {
-                                while (valid() && !coordinator.djAnalysisSettled(fallbackKey, introOnly = true)) delay(200L)
-                            }
-                        }
-                        if (!valid() || coordinator.djAnalysisStatus(outKey, introOnly = true) != "available") return@withTimeoutOrNull
-                        status("Outgoing outro unavailable · comparing cached tempo/key", 0)
-                    }
-                    // Read cached candidates first. No network or decode for this pass.
-                    // Prepared rendition is accepted only under the current quality policy.
+                    outgoingBpm = coordinator.djBpm(current, intro = false) ?: return@withTimeoutOrNull
                     for (i in upcoming.indices) {
-                        if (!valid()) break
+                        if (!valid() || remainingScanMs() <= 0L) break
+                        attempted++
+                        status("Analyzing intro $attempted/${upcoming.size}")
                         val item = player.getMediaItemAt(nextIndex + i)
                         val track = item.toPlayableTrack()
-                        if (item.mediaId in unavailableMediaIds || keys[i] == neuralSongKey(currentTrack) || keys.indexOf(keys[i]) != i) continue
-                        val prepared = if (item.localConfiguration?.uri?.scheme == "lastwave") {
-                            findPreparedStreamFor(track, track.videoId, track.mediaIdKey() in losslessBypassMediaIds, quality)
-                                ?.takeIf { !it.isExpired() && it.segmentedDrm == null && it.mimeType.startsWith("audio/") &&
-                                    isStreamAllowedForQuality(it, quality, latestPlaybackSettings) }
-                        } else null
-                        val ready = prepared?.let { track.toMediaItem(it) } ?: item
-                        if (ready.localConfiguration?.uri?.scheme == "lastwave") {
-                            passportHints[i] = withContext(Dispatchers.IO) { coordinator.djRecordingHint(current, track) }
-                            continue
-                        }
-                        val cached = withContext(Dispatchers.IO) { coordinator.djCandidateScore(current, ready) }
-                        if (!valid()) break
-                        if (cached != null) {
-                            scores[i] = cached
-                            analysedItems[i] = ready
-                            resolvedStreams[i] = prepared
-                        } else {
-                            passportHints[i] = withContext(Dispatchers.IO) { coordinator.djRecordingHint(current, track) }
-                        }
-                    }
-                    status("Cached comparison · ${scores.count { it != null }} verified, ${passportHints.count { it != null }} hints", scores.count { it != null })
-                    cacheCount = scores.count { it != null }
-                    // Hints may select which streams to resolve first, never the final queue order.
-                    val freshOrder = upcoming.indices.sortedWith(compareByDescending<Int> { passportHints[it] ?: -1.0 }.thenBy { it })
-                    for (i in freshOrder) {
-                        if (!valid() || fresh >= adaptiveLimit) break
-                        if (scores[i] != null) continue
-                        if (strongPreparedMatch()) break
-                        if (!valid()) break
-                        // Keep at least one precision window in reserve for the selected candidate.
-                        if (bestIndex() != null && remainingScanMs() < 24_000L) break
-                        status("Resolving candidate ${fresh + 1}/$adaptiveLimit · $cacheCount cached", scores.count { it != null })
-                        val item = player.getMediaItemAt(nextIndex + i)
-                        val track = item.toPlayableTrack()
-                        if (item.mediaId in unavailableMediaIds || keys[i] == neuralSongKey(currentTrack) || keys.indexOf(keys[i]) != i) {
-                            Log.i("NeuralMixDJ", "Candidate ${i + 1}: unavailable or repeated song")
-                            continue
-                        }
-                        fresh++
+                        if (item.mediaId in unavailableMediaIds) continue
                         val input = autoMixAnalysisInput(item)
                         var ready = item
                         var source = input
@@ -5567,93 +5480,34 @@ class MusicPlayer @Inject constructor(
                             Log.i("NeuralMixDJ", "Candidate ${i + 1}: unsupported or unresolved input")
                             continue
                         }
-                        inputByCandidate[i] = source
-                        status("Analyzing candidate $fresh/$adaptiveLimit · $cacheCount cached", scores.count { it != null })
                         val key = coordinator.requestDjAnalysis(track, ready, source, introOnly = true) ?: break
-                        // One decode at a time; a per-candidate limit prevents a bad stream
-                        // monopolizing the whole scheduler. A partial scan may still win.
+                        // Never build a backlog behind a stuck decoder.
                         withTimeoutOrNull(18_000L) {
-                            while (valid() && !coordinator.djAnalysisSettled(key, introOnly = true)) delay(200L)
+                            while (valid() && !coordinator.djAnalysisSettled(key, introOnly = true)) delay(150L)
                         }
                         if (!valid()) break
-                        scores[i] = withContext(Dispatchers.IO) { coordinator.djCandidateScore(current, ready) }
+                        bpms[i] = coordinator.djBpm(ready, intro = true)
                         analysedItems[i] = ready
-                        Log.i("NeuralMixDJ", "Candidate ${i + 1}: ${coordinator.djAnalysisStatus(key, introOnly = true)}, rank=${scores[i]}")
-                        if (!valid()) break
-                        status("Candidate analysis · ${scores.count { it != null }} scored", scores.count { it != null })
-                        if (!coordinator.djAnalysisSettled(key, introOnly = true)) break // don't queue more work behind a stalled decode
-                    }
-                    // Refine only the current best candidate, not every prospective song.
-                    // Re-rank below using the revised evidence; never force the preview winner.
-                    val best = bestIndex()
-                    if (best != null && valid() && remainingScanMs() >= 24_000L) {
-                        val ready = analysedItems[best]
-                        if (ready != null) {
-                            val plan = coordinator.djPreviewPlan(current, ready, duration, player.currentPosition)
-                            if (valid() && (plan?.beatLocked != true || (plan.bars ?: 0) < 4)) {
-                                val source = inputByCandidate[best] ?: autoMixAnalysisInput(ready)
-                                if (source != null) {
-                                    val key = coordinator.requestDjPrecision(ready.toPlayableTrack(), ready, source, intro = true)
-                                    if (key != null) {
-                                        status("Precision analysis · verifying selected intro", scores.count { it != null })
-                                        withTimeoutOrNull(22_000L) {
-                                            while (valid() && !coordinator.djPrecisionSettled(key)) delay(200L)
-                                        }
-                                        if (valid()) scores[best] = withContext(Dispatchers.IO) { coordinator.djCandidateScore(current, ready) } ?: scores[best]
-                                    }
-                                }
-                            }
-                        }
+                        status("Intro $attempted/${upcoming.size} complete")
+                        if (!coordinator.djAnalysisSettled(key, introOnly = true)) break
                     }
                 }
-                Log.i("NeuralMixDJ", "Scan results: $scores; cached=$cacheCount fresh=$fresh/$adaptiveLimit")
-                if (!valid()) {
-                    neuralDjDiagnostic("Scan discarded: queue, playback, rendition or deadline changed")
-                    return@launch
-                }
-                status("Ranking candidates · ${scores.count { it != null }} scored", scores.count { it != null })
-                // Commit as soon as analysis is ready, with preparation time in reserve.
-                if (!valid() || !schedule.canCommit(player.currentPosition, neuralDjDuration())) {
-                    neuralDjDiagnostic("Prepared scan expired before queue commit")
-                    return@launch
-                }
-                // Re-score any rendition changed by ordinary preloading. Never bind a
-                // fingerprint to a different edit or force a lower-quality stream.
+                if (!valid() || !schedule.canCommit(player.currentPosition, neuralDjDuration())) return@launch
                 fun keyOf(item: MediaItem) = com.lastwave.app.playback.automix.engine.DualDeckTransportCoordinator.neuralAnalysisKey(item)
-                for (i in scores.indices) {
+                for (i in bpms.indices) {
                     val ready = analysedItems[i] ?: continue
                     val live = player.getMediaItemAt(nextIndex + i)
-                    if (live.mediaId in unavailableMediaIds) {
-                        scores[i] = null
-                        analysedItems[i] = null
-                        continue
-                    }
-                    val changed = keyOf(live) != keyOf(ready) && live.localConfiguration?.uri?.scheme != "lastwave"
-                    val verified = if (changed) live else ready
-                    scores[i] = withContext(Dispatchers.IO) { coordinator.djCandidateScore(current, verified) }
-                    if (!valid()) return@launch
-                    if (changed) {
-                        analysedItems[i] = live
-                        resolvedStreams[i] = null
-                    }
+                    if (live.mediaId in unavailableMediaIds ||
+                        (live.localConfiguration?.uri?.scheme != "lastwave" && keyOf(live) != keyOf(ready))) bpms[i] = null
                 }
-                val optimizer = com.lastwave.app.playback.automix.neuralmix.NeuralQueueOptimizer
-                val ranks = scores.map { it?.score }
-                status("Ranking measured scores · bass only for ties", scores.count { it != null })
-                // Cache reads and bass-envelope comparison happen off the playback thread.
-                val priority = withContext(Dispatchers.IO) {
-                    optimizer.prioritize(ranks) { i ->
-                        analysedItems[i]?.let { coordinator.djBassTie(current, it) }
-                            ?.also { tieScores[keys[i]] = it }
-                    }
-                }
-                if (!valid()) return@launch
+                val priority = tempo.priority(outgoingBpm, bpms)
                 if (priority.isEmpty()) {
-                    neuralQueueStatus("No acoustic evidence · keeping queue order", total = upcoming.size)
-                    // Do not mark failure as a committed winner. The scheduler
-                    // may retry while the deadline allows, including after a seek back.
+                    coordinator.cancelUnusedDjAnalysis(currentKey, null)
+                    neuralQueueStatus("No reliable BPM · keeping queue order", total = upcoming.size,
+                        outgoingBpm = outgoingBpm, attempted = attempted, committed = true)
                     return@launch
                 }
+                status("Selecting minimum BPM difference")
                 // No musical rejection. A failed/expired rendition is a technical
                 // constraint; try the next measured candidate and preserve all tracks.
                 var winner: Int? = null
@@ -5665,17 +5519,25 @@ class MusicPlayer @Inject constructor(
                     val resolved = resolvedStreams[candidate]
                     if (keyOf(live) != keyOf(ready)) {
                         if (resolved == null || resolved.isExpired() || live.localConfiguration?.uri?.scheme != "lastwave" ||
-                            publishNextPreparedStream(index, live.mediaId, resolved) == null ||
-                            keyOf(player.getMediaItemAt(index)) != keyOf(ready)) {
-                            scores[candidate] = null
+                            publishNextPreparedStream(index, live.mediaId, resolved) == null) {
+                            bpms[candidate] = null
                             continue
                         }
+                        // Publishing a resolved search result may replace its query ID
+                        // with a real video ID. Accept only our own synchronous replacement
+                        // after verifying both the exact recording and original song identity.
+                        val published = player.getMediaItemAt(index)
+                        if (keyOf(published) != keyOf(ready) || neuralSongKey(published.toPlayableTrack()) != keys[candidate]) {
+                            bpms[candidate] = null
+                            continue
+                        }
+                        candidateMediaIds[candidate] = published.mediaId
                     }
                     winner = candidate
                     break
                 }
                 val selected = winner ?: run {
-                    neuralQueueStatus("No playable analysed rendition · keeping queue order", scores.count { it != null }, upcoming.size)
+                    neuralQueueStatus("No playable analyzed rendition · keeping queue order", bpms.count { it != null }, upcoming.size, committed = true, outgoingBpm = outgoingBpm, attempted = attempted)
                     return@launch
                 }
                 val chain = listOf(selected) // exactly one winner; all other entries retain their relative order
@@ -5687,9 +5549,9 @@ class MusicPlayer @Inject constructor(
                 val selectedKey = keyOf(selectedItem)
                 val selectedMediaId = selectedItem.mediaId
                 val plan = coordinator.djPreviewPlan(current, selectedItem, duration, player.currentPosition)
-                val finalScore = withContext(Dispatchers.IO) { coordinator.djCandidateScore(current, selectedItem) }
+                val finalBpm = coordinator.djBpm(selectedItem, intro = true)
                 if (!valid()) return@launch
-                if (finalScore != scores[selected]) {
+                if (finalBpm != bpms[selected] || coordinator.djBpm(current, intro = false) != outgoingBpm) {
                     neuralDjDiagnostic("Acoustic evidence changed during preview · retrying")
                     return@launch
                 }
@@ -5699,7 +5561,7 @@ class MusicPlayer @Inject constructor(
                     neuralDjDiagnostic("Selected recording changed during preview · retrying")
                     return@launch
                 }
-                val moves = optimizer.moves(upcoming.size, chain)
+                val moves = com.lastwave.app.playback.automix.neuralmix.NeuralQueueOptimizer.moves(upcoming.size, chain)
                 if (moves.isNotEmpty()) {
                     // Main-thread transaction: no suspensions between validation and moves.
                     preloadJob?.cancel()
@@ -5716,14 +5578,15 @@ class MusicPlayer @Inject constructor(
                 }
                 // The preview is advisory; the real transport revalidates its cue and route.
                 val preview = if (plan?.beatLocked == true) " · beat-aligned plan" else " · ${plan?.neuralReason ?: "fallback preparation"}"
+                coordinator.cancelUnusedDjAnalysis(currentKey, selectedKey)
                 neuralCommittedPair = currentKey to selectedKey
                 // Movement is relative to this cycle's pre-promotion queue, not
                 // a stale position from a previous song's optimization.
                 neuralOriginalPositions[keys[selected]] = nextIndex + selected + 1
                 neuralQueueStatus((if (moves.isEmpty()) "Best available track already next" else "Next track prioritized") + preview,
-                    scores.count { it != null }, upcoming.size, listOf(keys[selected]), committed = true,
-                    scores = scoreSnapshot().filterKeys { it == keys[selected] }, bassTies = tieScores.filterKeys { it == keys[selected] })
-                Log.i("NeuralMixDJ", "Committed priority sequence $chain; scores=$scores; moves=$moves")
+                    bpms.count { it != null }, upcoming.size, listOf(keys[selected]), committed = true,
+                    outgoingBpm = outgoingBpm, selectedBpm = finalBpm, attempted = attempted)
+                Log.i("NeuralMixDJ", "Committed tempo priority $chain; outgoing=$outgoingBpm; intros=$bpms; moves=$moves")
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {

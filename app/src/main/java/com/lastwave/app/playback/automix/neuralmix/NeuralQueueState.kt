@@ -10,8 +10,9 @@ data class NeuralQueueState(
     val priorityKeys: List<String> = emptyList(),
     val committed: Boolean = false,
     val previewDepth: Int = 1,
-    val scores: Map<String, CompatibilityScore> = emptyMap(),
-    val bassTies: Map<String, Double> = emptyMap(),
+    val outgoingBpm: Float? = null,
+    val selectedBpm: Float? = null,
+    val attempted: Int = 0,
 )
 
 /** Rank all measured candidates. Unknowns stay in their original relative order. */

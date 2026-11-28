@@ -840,6 +840,10 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
+    fun setNeuralStyle(value: com.lastwave.app.playback.automix.api.NeuralTransitionStyle) = launchSettingsAction("update NeuralMix style") { autoMixPreferences.setNeuralStyle(value) }
+    fun setNeuralBlendBeats(value: Int) = launchSettingsAction("update NeuralMix blend length") { autoMixPreferences.setNeuralBlendBeats(value) }
+    fun setNeuralSmoothRestore(value: Boolean) = launchSettingsAction("update NeuralMix restoration") { autoMixPreferences.setNeuralSmoothRestore(value) }
+    fun resetNeuralTempoSettings() = launchSettingsAction("reset NeuralMix") { autoMixPreferences.resetNeuralTempoSettings() }
     fun setNeuralAllQueues(enabled: Boolean) = launchSettingsAction("update NeuralMix queue scope") { autoMixPreferences.setNeuralAllQueues(enabled) }
     fun setNeuralPriorityTracks(value: Int) = launchSettingsAction("update NeuralMix priority size") { autoMixPreferences.setNeuralPriorityTracks(value) }
     fun setNeuralBass(enabled: Boolean) = launchSettingsAction("update NeuralMix bass") { autoMixPreferences.setNeuralBass(enabled) }

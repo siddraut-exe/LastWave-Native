@@ -130,19 +130,19 @@ class TransitionPlannerTest {
     }
 
     @Test
-    fun neuralMixUsesPrimaryEvidenceWithoutFingerprintButRequiresLiveBeatConfidence() {
+    fun neuralMixUsesOnlyTempoButRequiresLiveBeatConfidence() {
         val settings = AutoMixSettings(neuralMixEnabled = true)
         val out = outSig(beatOutro.copy(camelotKey = "8A", keyConfidence = 0.9f))
         val inc = inSig(beatIntro.copy(camelotKey = "8A", keyConfidence = 0.9f))
         val compatible = plan(out, inc, settings) as MixPlan
         assertTrue(compatible.beatLocked)
-        assertEquals(MixShape.EQUAL_POWER, compatible.shape)
-        assertEquals(100.0, requireNotNull(compatible.neuralScore).score, 1e-9)
+        assertEquals(MixShape.CINEMATIC, compatible.shape)
+        assertNull(compatible.neuralScore)
         val weak = inc.copy(intro = inc.intro!!.copy(grid = inc.intro.grid!!.copy(confidence = 0.4f)))
         val fallback = plan(out, weak, settings) as MixPlan
         assertFalse(fallback.beatLocked)
         assertTrue(requireNotNull(fallback.neuralReason).contains("Incoming beat confidence"))
-        assertEquals(100.0, requireNotNull(fallback.neuralScore).score, 1e-9)
+        assertNull(fallback.neuralScore)
         val far = inc.copy(intro = inc.intro.copy(grid = inc.intro.grid!!.copy(bpm = 170f)))
         assertEquals(MixShape.ECHO_OUT, (plan(out, far, settings) as MixPlan).shape)
     }
@@ -153,7 +153,7 @@ class TransitionPlannerTest {
         val inc = inSig(beatIntro)
         val decision = plan(out, inc, AutoMixSettings(neuralMixEnabled = true)) as MixPlan
         assertTrue(decision.beatLocked)
-        assertTrue(requireNotNull(decision.bars) <= 2)
+        assertTrue(requireNotNull(decision.bars) <= 4)
     }
 
     @Test
@@ -177,20 +177,20 @@ class TransitionPlannerTest {
         assertTrue(late.beatLocked)
         assertTrue(late.cueOutMs >= 192_000L)
         val expired = TransitionPlanner.plan(PlanInput(track("a"), track("b"), outDuration, inDuration,
-            out, inc, settings, 1f, 1f, earliestOutCueMs = 197_000L)) as MixPlan
-        assertFalse(expired.beatLocked)
+            out, inc, settings, 1f, 1f, earliestOutCueMs = 197_000L))
+        assertTrue(expired is MixBypass)
     }
 
     @Test
-    fun neuralMixClashUsesActualBassOrFilter() {
+    fun neuralMixStyleAndBassAreIndependentOfKey() {
         val settings = AutoMixSettings(neuralMixEnabled = true)
         val out = outSig(beatOutro.copy(camelotKey = "8A", keyConfidence = 0.9f))
         val inc = inSig(beatIntro.copy(camelotKey = "2B", keyConfidence = 0.9f))
         val swap = plan(out, inc, settings) as MixPlan
-        assertEquals(MixShape.BASS_SWAP, swap.shape)
+        assertEquals(MixShape.CINEMATIC, swap.shape)
         assertNotNull(swap.bassSwapAtMs)
         val weak = inc.copy(intro = inc.intro!!.copy(grid = inc.intro.grid!!.copy(confidence = 0.4f)))
-        val filter = plan(out, weak, settings) as MixPlan
+        val filter = plan(out, weak, settings.copy(neuralStyle = com.lastwave.app.playback.automix.api.NeuralTransitionStyle.FILTER)) as MixPlan
         assertEquals(MixShape.FILTER_FADE, filter.shape)
         assertFalse(filter.beatLocked)
     }
@@ -325,4 +325,38 @@ class TransitionPlannerTest {
         assertTrue(plan(out, inSig(beatIntro)) is MixPlan)
     }
 
+
+    @Test fun cinematicUsesFull32BeatsAndIgnoresHarmony() {
+        val out = outSig(beatOutro.copy(camelotKey = "1A"))
+        val inc = inSig(beatIntro.copy(endMs = 30_000L, audibleEndMs = 30_000L, camelotKey = "7B"))
+        val mix = plan(out, inc, AutoMixSettings(neuralMixEnabled = true)) as MixPlan
+        assertTrue(mix.beatLocked)
+        assertEquals(8, mix.bars)
+        assertEquals(32 * 60_000.0 / 124, mix.overlapMs.toDouble(), 2.0)
+        assertEquals(MixShape.CINEMATIC, mix.shape)
+        assertNull(mix.keyPair)
+    }
+    @Test fun extendedFitsOnlyVerifiedIntro() {
+        val out = outSig(beatOutro.copy(grid = beatOutro.grid!!.copy(bpm = 150f)))
+        val inc = inSig(beatIntro.copy(endMs = 30_000L, audibleEndMs = 30_000L, grid = beatIntro.grid!!.copy(bpm = 150f)))
+        val settings = AutoMixSettings(neuralMixEnabled = true, neuralBlendBeats = 64)
+        val mix = plan(out, inc, settings) as MixPlan
+        assertEquals(16, mix.bars)
+        assertTrue(mix.cueInMs + mix.overlapMs * mix.tempoRatio <= 30_000)
+        val short = plan(out, inc.copy(intro = inc.intro!!.copy(audibleEndMs = 12_000L)), settings) as MixPlan
+        assertTrue(short.overlapMs < mix.overlapMs)
+    }
+    @Test fun rawTempoDoesNotFoldOctaves() {
+        val half = inSig(beatIntro.copy(grid = beatIntro.grid!!.copy(bpm = 62f)))
+        assertFalse((plan(outSig(beatOutro), half, AutoMixSettings(neuralMixEnabled = true)) as MixPlan).beatLocked)
+    }
+    @Test fun cinematicBassToggleAndStyles() {
+        val base = AutoMixSettings(neuralMixEnabled = true, neuralBass = false)
+        val out = outSig(beatOutro); val inc = inSig(beatIntro)
+        assertNull((plan(out, inc, base) as MixPlan).bassSwapAtMs)
+        val shapes = mapOf(com.lastwave.app.playback.automix.api.NeuralTransitionStyle.SILK to MixShape.SILK_FADE,
+            com.lastwave.app.playback.automix.api.NeuralTransitionStyle.FILTER to MixShape.FILTER_FADE,
+            com.lastwave.app.playback.automix.api.NeuralTransitionStyle.ECHO to MixShape.ECHO_OUT)
+        for ((style, shape) in shapes) assertEquals(shape, (plan(out, inc, base.copy(neuralStyle = style)) as MixPlan).shape)
+    }
 }

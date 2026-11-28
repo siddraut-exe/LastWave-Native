@@ -87,4 +87,14 @@ class TrackAnalyzerTest {
         assertTrue("columns ${analysis.bands.size}", abs(analysis.bands.size - 200) <= 2)
         assertTrue(analysis.bands.any { (it shr 16) and 0xFF > 150 })
     }
+    @Test fun tempoOnlyUsesFractionalTempoWithoutKeyOrPhrases() {
+        for (bpm in listOf(96.4, 123.7, 149.3)) {
+            val window = TrackAnalyzer.analyze(AutoMixSignals.song(bpm, 30.0, 0.37), RATE, 0.0, tempoOnly = true)
+            val grid = requireNotNull(window.grid)
+            assertEquals("fractional tempo $bpm", bpm, grid.bpm.toDouble(), 0.5)
+            assertTrue(grid.confidence >= 0.6f)
+            assertEquals(null, window.camelotKey)
+            assertTrue(window.phrases.isEmpty())
+        }
+    }
 }

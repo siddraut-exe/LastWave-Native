@@ -14,8 +14,6 @@ import com.lastwave.app.playback.automix.api.MixShape
 import com.lastwave.app.playback.automix.api.CamelotKey
 import com.lastwave.app.playback.automix.api.TransitionDurationMode
 import com.lastwave.app.playback.automix.api.TransitionStyle
-import com.lastwave.app.playback.automix.neuralmix.NeuralMixTransitionPolicy
-import com.lastwave.app.playback.automix.neuralmix.SignatureCompatibility
 import kotlin.math.abs
 import kotlin.math.roundToLong
 
@@ -105,23 +103,15 @@ object TransitionPlanner {
         if (input.settings.neuralMixEnabled && input.outgoingSignature?.let {
                 abs(it.durationMs - input.outgoingDurationMs) > 2_000L
             } == true) return MixBypass("Outgoing decoded duration differs from acoustic analysis")
+        if (input.settings.neuralMixEnabled) return TempoTransitionPlanner.plan(input)
         val outro = input.outgoingSignature?.outro
         val intro = input.incomingSignature?.intro
         val outEnd = outro?.audibleEndMs
             ?.coerceIn(input.outgoingDurationMs - MAX_OUTRO_TRIM_MS, input.outgoingDurationMs)
             ?: input.outgoingDurationMs
         val inStart = intro?.audibleStartMs?.coerceIn(0L, MAX_INTRO_TRIM_MS) ?: 0L
-        val neural = input.settings.neuralMixEnabled
-        val compatibility = if (neural) input.outgoingSignature?.let { out ->
-            input.incomingSignature?.let { incoming -> SignatureCompatibility.compare(out, incoming) }
-        } else null
-        val confidentBars = (outro?.grid?.barConfidence ?: 0f) >= 0.5f && (intro?.grid?.barConfidence ?: 0f) >= 0.5f
-        val maxBars = if (neural) NeuralMixTransitionPolicy.maxBars(compatibility).coerceAtMost(if (confidentBars) 8 else 2) else 16
-        var rejection = if (compatibility == null) "Acoustic evidence unavailable" else "No supported phrase length"
-        val result = (if (maxBars > 0) beatmix(input, outro, intro, outEnd, inStart, maxBars) { rejection = it } else null)
+        return beatmix(input, outro, intro, outEnd, inStart, 16) { }
             ?: fade(input, outro, intro, outEnd, inStart)
-        val reason = if (!result.beatLocked) rejection else "Beat and phrase aligned"
-        return if (neural) result.copy(neuralScore = compatibility, neuralMode = true, neuralReason = reason) else result
     }
 
     /** The next track of the same album: the artist sequenced that join, keep it. */
@@ -150,36 +140,27 @@ object TransitionPlanner {
             ?: return reject("Outgoing beat confidence ${"%.2f".format(outro.grid?.confidence ?: 0f)}; required 0.60")
         val inGrid = intro.grid?.takeIf { it.confidence >= MIN_BEAT_CONFIDENCE && it.bpm.isFinite() && it.bpm > 0 && it.downbeatMs.isFinite() }
             ?: return reject("Incoming beat confidence ${"%.2f".format(intro.grid?.confidence ?: 0f)}; required 0.60")
-        val neural = input.settings.neuralMixEnabled
-        val ratio = tempoRatio(outGrid, inGrid, neural) ?: return reject("Tempo ratio exceeds supported stretch")
-        if (neural && (outro.audibleStartMs == null || outro.audibleEndMs == null || intro.audibleStartMs == null || intro.audibleEndMs == null))
-            return reject("No verified audible overlap")
+        val ratio = tempoRatio(outGrid, inGrid) ?: return reject("Tempo ratio exceeds supported stretch")
         val keys = keyPair(outro, intro)
         val clash = keys?.let {
             AutoMixCamelotClassifier.evaluateCompatibility(it.first, it.second).tier == HarmonicCompatibilityTier.DISSONANT
         } == true
-        if (input.settings.neuralMixEnabled && clash && !input.settings.neuralBass) return reject("Harmonic clash; bass exchange disabled")
         val barMs = outGrid.barMs
         val preferred = when (input.settings.durationMode) {
             TransitionDurationMode.AUTO -> if (8 * barMs <= AUTO_BEATMIX_MAX_MS) 8 else 4
             TransitionDurationMode.MANUAL -> listOf(4, 8, 16).minBy { abs(it * barMs - input.settings.targetDurationSeconds * 1000.0) }
         }
-        val swapEnabled = if (input.settings.neuralMixEnabled) input.settings.neuralBass && clash else input.settings.spectralFilterSweepsEnabled
+        val swapEnabled = input.settings.spectralFilterSweepsEnabled
         val shape = if (swapEnabled) MixShape.BASS_SWAP else MixShape.EQUAL_POWER
         // Clashing keys get the shortest phrase so the two harmonies barely meet.
-        val lengths = if (input.settings.neuralMixEnabled) listOf(8, 4, 2, 1) else listOf(16, 8, 4)
-        val safeOutEnd = if (neural) minOf(outEnd, outro.audibleEndMs ?: outEnd) else outEnd
-        val safeInEnd = if (neural) minOf(intro.endMs, intro.audibleEndMs ?: intro.endMs) else intro.endMs
-        if (neural && safeOutEnd < input.outgoingDurationMs - MAX_OUTRO_TRIM_MS)
-            return reject("Audible outro ends before supported trim window")
+        val lengths = listOf(16, 8, 4)
+        val safeOutEnd = outEnd
         val candidates = lengths.filter { it <= minOf(maxBars, if (clash) 4 else preferred) }.flatMap { bars ->
             val overlap = bars * barMs
             val latest = outGrid.downbeatAtOrBefore(safeOutEnd - overlap)
             val cueOuts = (0..MAX_PHRASE_SEARCH_BARS).map { latest - it * barMs }
-                .filter { it >= outro.startMs && it >= input.outgoingDurationMs * 0.5 &&
-                    (!neural || (it >= (outro.audibleStartMs ?: outro.startMs) && it >= input.earliestOutCueMs)) }
-            cueIns(inGrid, intro, inStart, overlap * ratio).filter { !neural ||
-                (it + overlap * ratio <= safeInEnd && it <= MAX_INTRO_TRIM_MS && it >= (intro.audibleStartMs ?: inStart)) }.flatMap { cueIn ->
+                .filter { it >= outro.startMs && it >= input.outgoingDurationMs * 0.5 }
+            cueIns(inGrid, intro, inStart, overlap * ratio).flatMap { cueIn ->
                 cueOuts.map { cueOut ->
                     Candidate(bars, cueOut, cueIn, overlap, ((latest - cueOut) / barMs).roundToLong().toInt())
                 }
@@ -188,15 +169,7 @@ object TransitionPlanner {
             candidate to score(candidate, preferred, ratio, shape, outro, intro, input)
         }
         if (candidates.isEmpty()) return reject("No valid audible beat-aligned cue window")
-        // Original AutoMix retains its previous selection policy. NeuralMix
-        // evaluates every safe alternative before giving up on beat matching.
-        val best = if (neural) {
-            candidates.filter { !input.settings.neuralVocals || it.second.clashMs <= MAX_BEATMIX_CLASH_MS }
-                .maxByOrNull { (candidate, verdict) ->
-                    // Modest preference for a longer harmonically compatible Phrase Fade.
-                    verdict.total + if (!clash && keys != null && !verdict.cutsLine) candidate.bars * 0.5 else 0.0
-                }
-        } else candidates.maxByOrNull { it.second.total }
+        val best = candidates.maxByOrNull { it.second.total }
             ?.takeIf { it.second.clashMs <= MAX_BEATMIX_CLASH_MS }
         val (chosen, verdict) = best ?: return reject("Vocal overlap exceeds protection limit")
         // Never schedule a bass handoff between beats for a one-bar blend.
@@ -264,7 +237,7 @@ object TransitionPlanner {
             input.outgoingSignature, input.incomingSignature,
             candidate.cueOut, candidate.cueIn, candidate.overlap, ratio, shape,
         )
-        val protect = !input.settings.neuralMixEnabled || input.settings.neuralVocals
+        val protect = true
         val total = sectionAtStart.coerceAtMost(PHRASE_SCORE_CAP) +
             dropAtEnd.coerceAtMost(PHRASE_SCORE_CAP) -
             candidate.barsBack * LOST_BAR_COST -
@@ -303,7 +276,7 @@ object TransitionPlanner {
         val inSig = input.incomingSignature
         // Wait for the singer: a line still running while the old song turns
         // down is cut mid-word, so the fade starts when that line ends.
-        val protect = !input.settings.neuralMixEnabled || input.settings.neuralVocals
+        val protect = true
         val lineEnd = outSig?.vocals
             ?.filter { it.startMs < cueOut + overlap * 3 / 4 && it.endMs > cueOut }
             ?.maxOfOrNull { it.endMs }
@@ -323,30 +296,12 @@ object TransitionPlanner {
             overlap = VOCAL_CLASH_MS
             cueOut = outEnd - overlap
         }
-        val swap = (if (input.settings.neuralMixEnabled) input.settings.neuralBass else input.settings.spectralFilterSweepsEnabled) && when (shape) {
+        val swap = input.settings.spectralFilterSweepsEnabled && when (shape) {
             MixShape.HOLD_OUTGOING -> overlap >= 1_500L
             else -> overlap >= 6_000L
         }
         if (swap && shape == MixShape.EQUAL_POWER) shape = MixShape.BASS_SWAP
-        // Select an actual supported effect by factor evidence, not the aggregate score.
-        if (input.settings.neuralMixEnabled) {
-            val evidence = outSig?.let { a -> inSig?.let { b -> SignatureCompatibility.compare(a, b) } }
-            val tempo = evidence?.components?.get("tempo")
-            val harmony = evidence?.components?.get("harmonic")
-            val outgoingGrid = outro?.grid?.takeIf { it.confidence >= MIN_BEAT_CONFIDENCE && it.bpm.isFinite() && it.bpm > 0 }
-            shape = when {
-                tempo != null && tempo < 0.5 && outgoingGrid != null && overlap >= 1_500L -> MixShape.ECHO_OUT
-                harmony != null && harmony < 0.9 && overlap >= 1_500L && input.settings.neuralBass -> MixShape.FILTER_FADE
-                else -> if (shape == MixShape.HOLD_OUTGOING) shape else MixShape.EQUAL_POWER
-            }
-            if (shape == MixShape.ECHO_OUT) {
-                // Echo duration uses a trusted outgoing beat, not incoming tempo.
-                val echoLength = (4 * outgoingGrid!!.beatMs).roundToLong().coerceIn(1_500L, 4_000L)
-                overlap = minOf(overlap, echoLength)
-                cueOut = outEnd - overlap
-            }
-        }
-        val doSwap = if (input.settings.neuralMixEnabled) shape == MixShape.FILTER_FADE else swap
+        val doSwap = swap
         return MixPlan(
             cueOutMs = cueOut,
             cueInMs = inStart,
@@ -366,11 +321,11 @@ object TransitionPlanner {
     }
 
     /** Incoming speed that matches the outgoing tempo, allowing half/double time, or null if too far. */
-    private fun tempoRatio(outGrid: BeatGrid, inGrid: BeatGrid, neural: Boolean): Float? =
+    private fun tempoRatio(outGrid: BeatGrid, inGrid: BeatGrid): Float? =
         listOf(0.5f, 1f, 2f)
             .map { factor -> outGrid.bpm / (inGrid.bpm * factor) }
             .minBy { abs(it - 1f) }
-            .takeIf { abs(it - 1f) <= if (neural) 0.08f else MAX_TEMPO_STRETCH }
+            .takeIf { abs(it - 1f) <= MAX_TEMPO_STRETCH }
 
     private fun keyPair(outro: WindowAnalysis?, intro: WindowAnalysis?): Pair<CamelotKey, CamelotKey>? {
         val out = outro?.camelotKey?.takeIf { outro.keyConfidence >= MIN_KEY_CONFIDENCE } ?: return null

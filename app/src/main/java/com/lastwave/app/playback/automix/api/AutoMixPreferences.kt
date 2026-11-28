@@ -36,6 +36,9 @@ data class AutoMixSettings(
     val neuralQuality: ThermalProfile = ThermalProfile.BALANCED,
     val neuralAllQueues: Boolean = true,
     val neuralPriorityTracks: Int = 3,
+    val neuralStyle: NeuralTransitionStyle = NeuralTransitionStyle.CINEMATIC,
+    val neuralBlendBeats: Int = 32,
+    val neuralSmoothRestore: Boolean = true,
 )
 
 internal val Context.autoMixDataStore by preferencesDataStore(name = "automix_prefs")
@@ -45,6 +48,9 @@ class AutoMixPreferences @Inject constructor(
     @ApplicationContext private val context: Context,
 ) {
     private object Keys {
+        val NEURAL_STYLE = stringPreferencesKey("neuralmix_tempo_style")
+        val NEURAL_BEATS = intPreferencesKey("neuralmix_tempo_beats")
+        val NEURAL_RESTORE = booleanPreferencesKey("neuralmix_tempo_restore")
         val NEURAL_ALL_QUEUES = booleanPreferencesKey("neuralmix_all_queues")
         val NEURAL_PRIORITY_TRACKS = intPreferencesKey("neuralmix_priority_tracks")
         val NEURAL_BASS = booleanPreferencesKey("neuralmix_bass")
@@ -74,7 +80,10 @@ class AutoMixPreferences @Inject constructor(
         AutoMixSettings(
             autoMixEnabled = isEnabled && prefs[Keys.NEURAL_ENABLED] != true,
             neuralMixEnabled = prefs[Keys.NEURAL_ENABLED] ?: false,
-            intelligentDjEnabled = prefs[Keys.DJ_ENABLED] ?: false,
+            intelligentDjEnabled = prefs[Keys.DJ_ENABLED] ?: true,
+            neuralStyle = runCatching { NeuralTransitionStyle.valueOf(prefs[Keys.NEURAL_STYLE] ?: "CINEMATIC") }.getOrDefault(NeuralTransitionStyle.CINEMATIC),
+            neuralBlendBeats = (prefs[Keys.NEURAL_BEATS] ?: 32).takeIf { it in listOf(8, 16, 32, 64) } ?: 32,
+            neuralSmoothRestore = prefs[Keys.NEURAL_RESTORE] ?: true,
             neuralBass = prefs[Keys.NEURAL_BASS] ?: true,
             neuralVocals = prefs[Keys.NEURAL_VOCALS] ?: true,
             neuralAllQueues = prefs[Keys.NEURAL_ALL_QUEUES] ?: true,
@@ -104,6 +113,17 @@ class AutoMixPreferences @Inject constructor(
             }
         }
     }
+
+    suspend fun setNeuralStyle(value: NeuralTransitionStyle) { context.autoMixDataStore.edit { it[Keys.NEURAL_STYLE] = value.name } }
+    suspend fun setNeuralBlendBeats(value: Int) { context.autoMixDataStore.edit { it[Keys.NEURAL_BEATS] = value.takeIf { n -> n in listOf(8, 16, 32, 64) } ?: 32 } }
+    suspend fun setNeuralSmoothRestore(enabled: Boolean) { context.autoMixDataStore.edit { it[Keys.NEURAL_RESTORE] = enabled } }
+    suspend fun resetNeuralTempoSettings() { context.autoMixDataStore.edit {
+        it[Keys.DJ_ENABLED] = true
+        it[Keys.NEURAL_STYLE] = NeuralTransitionStyle.CINEMATIC.name
+        it[Keys.NEURAL_BEATS] = 32
+        it[Keys.NEURAL_BASS] = true
+        it[Keys.NEURAL_RESTORE] = true
+    } }
 
     suspend fun setNeuralAllQueues(enabled: Boolean) { context.autoMixDataStore.edit { it[Keys.NEURAL_ALL_QUEUES] = enabled } }
     suspend fun setNeuralPriorityTracks(value: Int) { context.autoMixDataStore.edit { it[Keys.NEURAL_PRIORITY_TRACKS] = value.takeIf { count -> count in listOf(3, 5, 8) } ?: 3 } }

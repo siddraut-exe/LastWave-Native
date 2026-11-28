@@ -1,4 +1,4 @@
-package com.lastwave.app.playback.neuralmix
+package com.lastwave.app.playback.neuralfuse
 
 import kotlin.math.PI
 import kotlin.math.abs

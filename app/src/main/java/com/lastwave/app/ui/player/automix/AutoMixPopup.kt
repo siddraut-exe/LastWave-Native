@@ -250,7 +250,7 @@ internal fun AutoMixPopupHost(
             ) {
                 var panelBounds by remember { mutableStateOf(Rect.Zero) }
                 Box(
-                    Modifier.width(minOf(maxWidth, 560.dp)).height(minOf(maxHeight, 520.dp))
+                    Modifier.width(minOf(maxWidth, 560.dp)).height(minOf(maxHeight, if (presented.fusion) 760.dp else 520.dp))
                         .onGloballyPositioned {
                             panelBounds = Rect(it.positionOnScreen(), Size(it.size.width.toFloat(), it.size.height.toFloat()))
                         },
@@ -267,6 +267,10 @@ internal fun AutoMixPopupHost(
                                 alpha = if (panelBounds.isEmpty) 0f else opacity.coerceIn(0f, 1f)
                             }
                             .drawWithContent {
+                                if (presented.fusion) {
+                                    drawContent()
+                                    return@drawWithContent
+                                }
                                 val p = expansion.coerceIn(0f, 1f)
                                 val scale = (0.86f + 0.14f * expansion).coerceAtLeast(0.01f)
                                 val badge = ui.badgeBounds.takeUnless { it.isEmpty } ?: panelBounds
@@ -283,7 +287,7 @@ internal fun AutoMixPopupHost(
                                 clipPath(mask) { this@drawWithContent.drawContent() }
                             }
                             .pointerInput(Unit) { detectTapGestures { } }
-                            .semantics { paneTitle = if (presented.fusion) "NeuralMix" else "AutoMix" },
+                            .semantics { paneTitle = if (presented.fusion) "NeuralFuse" else "AutoMix" },
                         shape = RoundedCornerShape(24.dp),
                         color = StudioSurface,
                     ) {
@@ -293,7 +297,7 @@ internal fun AutoMixPopupHost(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    if (presented.fusion) "NEURALMIX 2.0" else "AUTOMIX",
+                                    if (presented.fusion) "NeuralFuse" else "AUTOMIX",
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.Black,
@@ -306,7 +310,7 @@ internal fun AutoMixPopupHost(
                                 IconButton(onClick = ui::dismiss) {
                                     Icon(
                                         Icons.Filled.Close,
-                                        contentDescription = if (presented.fusion) "Close NeuralMix" else "Close AutoMix",
+                                        contentDescription = if (presented.fusion) "Close NeuralFuse" else "Close AutoMix",
                                         tint = StudioContent.copy(alpha = 0.7f),
                                         modifier = Modifier.size(20.dp),
                                     )

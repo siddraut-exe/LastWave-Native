@@ -5,7 +5,7 @@ import com.lastwave.app.playback.MediaType
 import com.lastwave.app.playback.automix.api.*
 import com.lastwave.app.playback.automix.engine.*
 import com.lastwave.app.playback.automix.analysis.*
-import com.lastwave.app.playback.neuralmix.*
+import com.lastwave.app.playback.neuralfuse.*
 import org.junit.Test
 import org.junit.Assert.*
 import kotlin.math.abs
@@ -88,6 +88,27 @@ class FusionTest {
     }
     @Test fun badWindowConfidenceFallsBack() {
         val i=pair();val s=i.outgoingSignature!!;val p=FusionPlanner.plan(i.copy(outgoingSignature=s.copy(outro=s.outro!!.copy(grid=s.outro.grid!!.copy(confidence=.2f))))) as MixPlan
+        assertFalse(p.beatLocked)
+    }
+    @Test fun missingGridStillAllowsVerifiedSpectralFade() {
+        val i=pair()
+        val a=i.outgoingSignature!!; val b=i.incomingSignature!!
+        val updated=i.copy(outgoingSignature=a.copy(outro=a.outro!!.copy(grid=null,bands=listOf(1,2,3))),
+            incomingSignature=b.copy(intro=b.intro!!.copy(grid=null,bands=listOf(1,2,3))))
+        val p=FusionPlanner.plan(updated) as MixPlan
+        assertFalse(p.beatLocked); assertEquals(TransitionStyle.SPECTRAL_SWEEP,p.style); assertEquals(8000L,p.overlapMs)
+        val off=FusionPlanner.plan(updated.copy(settings=i.settings.copy(spectralFilterSweepsEnabled=false))) as MixPlan
+        assertEquals(TransitionStyle.PERCEPTUAL_FADE,off.style)
+    }
+    @Test fun loopHarmonyRequiresVerifiedCompatibleKeys() {
+        val i=pair(); val a=i.outgoingSignature!!.outro!!; val b=i.incomingSignature!!.intro!!
+        assertTrue(FusionPlanner.rhythmHarmonyAllowed(a,b))
+        assertFalse(FusionPlanner.rhythmHarmonyAllowed(a,b.copy(camelotKey="2B")))
+        assertFalse(FusionPlanner.rhythmHarmonyAllowed(a,b.copy(keyConfidence=.2f)))
+        assertFalse(FusionPlanner.rhythmHarmonyAllowed(a,null))
+    }
+    @Test fun incomingRenditionMismatchCannotBeatMatch() {
+        val p=FusionPlanner.plan(pair().copy(incomingDurationMs=200_000)) as MixPlan
         assertFalse(p.beatLocked)
     }
 }

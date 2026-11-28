@@ -208,8 +208,8 @@ object SettingsSearchIndex {
             )
             add(
                 SettingsEntry(
-                    id = "audio.neuralmix",
-                    title = "NeuralMix 2.0",
+                    id = "audio.neuralfuse",
+                    title = "NeuralFuse",
                     subtitle = "Adaptive two-track transitions and swipeable Studio",
                     keywords = listOf(
                         "autodj", "automix", "camelot", "beat match", "dj blend",

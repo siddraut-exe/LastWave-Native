@@ -56,7 +56,7 @@ fun AudioQualityMixBadge(
             BlendPhase.BLENDING -> {
                 val bpmText = telemetry.syncedBpm?.takeUnless { telemetry.fusion && telemetry.beatSyncLost }?.let { "${it.toInt()} BPM" } ?: ""
                 val mixingText = buildString {
-                    append(if (telemetry.fusion) "NeuralMix" else "AutoMix")
+                    append(if (telemetry.fusion) "NeuralFuse" else "AutoMix")
                     if (bpmText.isNotEmpty()) append(" \u2022 ").append(bpmText)
                 }
 

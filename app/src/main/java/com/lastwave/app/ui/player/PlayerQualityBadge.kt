@@ -419,7 +419,7 @@ internal fun AppleMusicQualityBadge(
     val isFadeActive = !mixAvailable && shownTransition == BadgeTransition.FADE
 
     val displayTitle = when {
-        isMixActive -> if (autoMixUi.shownTelemetry(state.deckBlendTelemetry, trackKey).fusion) "NeuralMix" else "AutoMix"
+        isMixActive -> if (autoMixUi.shownTelemetry(state.deckBlendTelemetry, trackKey).fusion) "NeuralFuse" else "AutoMix"
         isFadeActive -> "Crossfade"
         switch != null -> (if (switch.upgrade) "Upgrading to " else "Switching to ") + switch.title
         else -> qualityTitle(state.audioCodec, state.isLossless, state.samplingRateKHz, state.bitDepth)

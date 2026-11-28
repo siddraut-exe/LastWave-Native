@@ -127,4 +127,10 @@ class DeckEqStageTest {
             }
         }
     }
+    @Test fun neuralFuseWideSweepAttenuatesMidrange() {
+        val source = AutoMixSignals.sine(500.0, 1.0, rate)
+        val stage = DeckEqStage().apply { schedule(EqAutomation(0, 0f, 0f, 1), null, bassCutHz=1200.0) }
+        val loss = rmsDb(run(stage,source), rate/2, rate) - rmsDb(source,rate/2,rate)
+        assertTrue("500 Hz loss $loss dB", loss < -12.0)
+    }
 }

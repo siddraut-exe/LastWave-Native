@@ -1,4 +1,4 @@
-name: NeuralMix Development Build
+name: NeuralFuse Development Build
 
 on:
   push:
@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build NeuralMix Debug APK
+    name: Build NeuralFuse Debug APK
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
@@ -72,14 +72,14 @@ jobs:
             --max-workers=2 \
             --stacktrace
 
-      - name: Verify NeuralMix signing certificate
+      - name: Verify NeuralFuse signing certificate
         run: |
           EXPECTED="4a17eae1e9bb632d25acc7e5145ca7ef1f50b862ef784ceb0d22370e7057cccd"
           ACTUAL=$("$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs app/build/outputs/apk/debug/app-debug.apk | awk '/certificate SHA-256 digest:/ {print $NF}')
           echo "Expected: $EXPECTED"
           echo "Actual:   $ACTUAL"
           if [ "$ACTUAL" != "$EXPECTED" ]; then
-            echo "ERROR: NeuralMix signing certificate mismatch"
+            echo "ERROR: NeuralFuse signing certificate mismatch"
             exit 1
           fi
           echo "Persistent signing verified successfully."
@@ -88,14 +88,14 @@ jobs:
         run: |
           mkdir -p neuralmix-artifacts
           cp app/build/outputs/apk/debug/app-debug.apk \
-            neuralmix-artifacts/LastWave-NeuralMix-debug.apk
+            neuralmix-artifacts/LastWave-NeuralFuse-debug.apk
           cd neuralmix-artifacts
           sha256sum *.apk > SHA256SUMS.txt
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: NeuralMix-Development-APK
+          name: NeuralFuse-Development-APK
           path: neuralmix-artifacts/
           if-no-files-found: error
 
@@ -110,7 +110,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: NeuralMix-Test-Reports
+          name: NeuralFuse-Test-Reports
           path: |
             app/build/reports/tests/
             app/build/test-results/

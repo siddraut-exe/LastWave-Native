@@ -1196,7 +1196,8 @@ class MusicPlayer @Inject constructor(
                     samplingRateKHz = if (isSpatialAudioCodec(stream?.audioCodec)) 48.0 else stream?.samplingRateKHz,
                 )
             }
-            if (!bitPerfectEnabled && (targetPlayer.playbackParameters.speed != userPlaybackSpeed || targetPlayer.playbackParameters.pitch != userPlaybackPitch)) {
+            if (!bitPerfectEnabled && !(autoMixCoordinator.get().isFusionEnabled && autoMixCoordinator.get().userParametersFor(targetPlayer) != null) &&
+                (targetPlayer.playbackParameters.speed != userPlaybackSpeed || targetPlayer.playbackParameters.pitch != userPlaybackPitch)) {
                 runCatching { targetPlayer.playbackParameters = PlaybackParameters(userPlaybackSpeed, userPlaybackPitch) }
             }
                 decodedSampleRateHz = 0
@@ -2135,6 +2136,7 @@ class MusicPlayer @Inject constructor(
         }
         autoMixCoord.analysisInput = ::autoMixAnalysisInput
         autoMixCoord.deckSink = { deck -> playerToSink[deck]?.autoMixTaps }
+        autoMixCoord.fusionDeckSink = { deck -> playerToSink[deck]?.takeIf { it.neuralFuseTapsAvailable }?.autoMixTaps }
         setupSpatializerListener()
         runCatching { restorePlaybackSession() }.getOrElse { error ->
             // A corrupt session or OEM media-stack failure must not become a
@@ -2250,7 +2252,8 @@ class MusicPlayer @Inject constructor(
                                         // A quality hot-swap owns the standby until it commits; during an
                                         // AutoMix blend the "standby" is the old song still fading out.
                                         if (!hotSwapActive && !autoMixCoordinator.get().isBlending &&
-                                            (!crossfadeStandbyArmed || standbyIndex != upcomingIdx)
+                                            (!crossfadeStandbyArmed || standbyIndex != upcomingIdx ||
+                                                (autoMixCoordinator.get().isFusionEnabled && currentStandby()?.currentMediaItem?.localConfiguration != nextItem.localConfiguration))
                                         ) {
                                             armCrossfadeStandby(upcomingIdx, nextItem)
                                         }
@@ -2271,7 +2274,9 @@ class MusicPlayer @Inject constructor(
                                     next = nextTrk,
                                     nextItem = nextItem,
                                     positionMs = runCatching { player.currentPosition }.getOrDefault(pos).coerceAtLeast(0L),
-                                    durationMs = player.duration.takeIf { it > 0L } ?: 0L,
+                                    durationMs = player.duration.takeIf { it > 0L } ?: if (autoMixCoordinator.get().isFusionEnabled) {
+                                        player.currentMediaItem?.localConfiguration?.customCacheKey?.let(preparedStreams::get)?.durationMs?.takeIf { it > 0L } ?: 0L
+                                    } else 0L,
                                 ),
                             )
                             if (updateCrossfade(pos)) {

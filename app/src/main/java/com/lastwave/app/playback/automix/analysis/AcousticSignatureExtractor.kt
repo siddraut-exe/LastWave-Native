@@ -13,6 +13,7 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import kotlin.math.roundToInt
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import javax.inject.Inject
@@ -47,6 +48,11 @@ class AcousticSignatureExtractor @Inject constructor(
         val attempts = ConcurrentHashMap<String, Int>()
         val retryAt = ConcurrentHashMap<String, Long>()
         val pending = ConcurrentHashMap.newKeySet<String>()
+        val status = ConcurrentHashMap<String, String>()
+        val candidates = ConcurrentHashMap<String, com.lastwave.app.playback.neuralfuse.LoopCandidate>()
+        val loops = ConcurrentHashMap<String, com.lastwave.app.playback.neuralfuse.RhythmLoop>()
+        val loopRequested = ConcurrentHashMap.newKeySet<String>()
+        val lyricJobs = ConcurrentHashMap<String, kotlinx.coroutines.Job>()
     }
     @Volatile private var fusion = FusionGeneration()
 
@@ -55,43 +61,109 @@ class AcousticSignatureExtractor @Inject constructor(
         val previous = fusion
         fusion = FusionGeneration()
         previous.jobs.values.forEach { it.cancel() }
+        previous.lyricJobs.values.forEach { it.cancel() }
     }
     fun fusionSignature(key: String): AcousticSignature? = fusion.results[key]
+    fun fusionLoop(key: String): com.lastwave.app.playback.neuralfuse.RhythmLoop? = fusion.loops[key]
+    fun requestFusionLoop(key: String, input: AnalysisInput) {
+        val state = fusion
+        val candidate = state.candidates[key] ?: return
+        // Only loop when timed lyrics affirm that no line intersects this interval.
+        val signature = state.results[key] ?: return
+        if (signature.hasVocalsBetween(candidate.startMs.toLong(), (candidate.startMs + candidate.lengthMs).toLong()) != false) return
+        if (!state.loopRequested.add(key)) return
+        val jobKey = "$key:loop"
+        val job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            try {
+                val loop = withTimeoutOrNull(12_000L) {
+                    PcmWindowDecoder(input).use { decoder ->
+                        if (decoder.durationMs > 0 && kotlin.math.abs(decoder.durationMs - signature.durationMs) > 1500) return@use null
+                        val start = kotlin.math.floor(candidate.startMs).toLong()
+                        val length = kotlin.math.ceil(candidate.lengthMs + 35).toLong()
+                        val raw = decoder.decode(start, length, stereo = true) ?: return@use null
+                        if (raw.channels != 2 || kotlin.math.abs(raw.startMs-start) > 15) return@use null
+                        val frames = (candidate.lengthMs * raw.sampleRate / 1000).roundToInt()
+                        val offset = ((candidate.startMs - raw.startMs)*raw.sampleRate/1000).roundToInt().coerceAtLeast(0)*2
+                        if (offset + frames*2 > raw.pcm.size) return@use null
+                        com.lastwave.app.playback.neuralfuse.RhythmLoop.create(raw.pcm.copyOfRange(offset, offset+frames*2), raw.sampleRate, frames)
+                    }
+                }
+                if (loop != null && fusion === state) state.loops[key] = loop
+            } catch (error: Exception) {
+                if (error is kotlinx.coroutines.CancellationException) throw error
+                Log.w(TAG, "NeuralFuse rhythm decode failed: ${error.javaClass.simpleName}")
+            } finally { state.jobs.remove(jobKey) }
+        }
+        state.jobs[jobKey] = job
+        job.start()
+    }
+    fun fusionStatus(key: String): String = fusion.status[key] ?: "Waiting for resolved audio"
+    private fun reliable(signature: AcousticSignature?): Boolean =
+        (signature?.intro ?: signature?.outro)?.grid?.let { it.confidence >= .6f } == true
     fun fusionSettled(key: String): Boolean {
         val state = fusion
-        return state.results.containsKey(key) ||
+        return reliable(state.results[key]) ||
             ((state.attempts[key] ?: 0) >= 2 && key !in state.pending)
     }
     fun requestFusionEdge(key: String, track: PlayableTrack, input: AnalysisInput,
                           outgoing: Boolean, durationHintMs: Long) {
         val state = fusion
-        if (state.results.containsKey(key) || (state.attempts[key] ?: 0) >= 2 ||
+        if (reliable(state.results[key]) || (state.attempts[key] ?: 0) >= 2 ||
             android.os.SystemClock.elapsedRealtime() < (state.retryAt[key] ?: 0L) ||
             !state.pending.add(key)) return
         state.attempts[key] = (state.attempts[key] ?: 0) + 1
+        state.status[key] = "Queued for audio analysis"
         val job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             try {
-                val result = withTimeoutOrNull(18_000L) {
+                state.status[key] = "Decoding audio"
+                val result = withTimeoutOrNull(24_000L) {
                     PcmWindowDecoder(input).use { decoder ->
                         val duration = decoder.durationMs.takeIf { it > 0L }
                             ?: durationHintMs.takeIf { it > 0L } ?: track.durationMs ?: return@use null
-                        val length = minOf(duration, if (outgoing) 40_000L else 30_000L)
+                        val retry = (state.attempts[key] ?: 1) > 1
+                        val length = minOf(duration, if (outgoing) if (retry) 24_000L else 40_000L else if (retry) 20_000L else 30_000L)
                         if (length < 6_000L) return@use null
                         val start = if (outgoing) duration - length else 0L
                         val pcm = decoder.decode(start, length) ?: return@use null
                         val end = pcm.startMs + pcm.pcm.size * 1000.0 / pcm.sampleRate
                         // Never use a grid from a truncated or wrong edge as a verified mix grid.
-                        if (kotlin.math.abs(pcm.startMs - start) > 750 || end < start + length - 1250) return@use null
-                        val window = TrackAnalyzer.analyze(pcm.pcm, pcm.sampleRate, pcm.startMs)
+                        val fullEdge = kotlin.math.abs(pcm.startMs - start) <= 750 && end >= start + length - 1250
+                        if (pcm.pcm.size < pcm.sampleRate * 3 || pcm.startMs < start - 750 || end > duration + 1500) return@use null
+                        state.status[key] = "Analyzing musical features"
+                        val analyzed = TrackAnalyzer.analyze(pcm.pcm, pcm.sampleRate, pcm.startMs)
+                        val window = if (fullEdge) analyzed else analyzed.copy(grid = null, phrases = emptyList())
+                        if (outgoing && fullEdge) window.grid?.let { grid ->
+                            com.lastwave.app.playback.neuralfuse.RhythmLoopFinder.find(pcm.pcm, pcm.sampleRate, pcm.startMs, grid)?.let { state.candidates[key] = it }
+                        }
                         AcousticSignature(key = key, durationMs = duration,
                             intro = if (outgoing) null else window,
                             outro = if (outgoing) window else null, vocals = null)
                     }
                 }
-                if (result != null) state.results[key] = result
+                if (result != null) {
+                    val previous = state.results[key]
+                    val oldWindow = previous?.intro ?: previous?.outro
+                    val newWindow = result.intro ?: result.outro
+                    if (previous == null || reliable(result) || (newWindow?.bands?.size ?: 0) >= (oldWindow?.bands?.size ?: 0)) {
+                        state.results.compute(key) { _, old -> result.copy(vocals = old?.vocals) }
+                    }
+                    state.status[key] = if (reliable(state.results[key])) "Beat analysis ready" else "Partial evidence · beat grid unavailable"
+                    // Do not hold the single decoder worker waiting for a lyrics provider.
+                    if (!state.lyricJobs.containsKey(key)) {
+                        val lyricJob = scope.launch(kotlinx.coroutines.Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                            try {
+                                val spans = withTimeoutOrNull(5_000L) { vocalSpans(track, result.durationMs) }
+                                if (spans != null && fusion === state) state.results.computeIfPresent(key) { _, old -> old.copy(vocals = spans) }
+                            } catch (error: Exception) { if (error is kotlinx.coroutines.CancellationException) throw error }
+                        }
+                        state.lyricJobs[key] = lyricJob
+                        lyricJob.start()
+                    }
+                } else state.status[key] = if (state.results.containsKey(key)) "Partial evidence · retry failed" else "Audio decode unavailable or timed out"
             } catch (error: Exception) {
                 if (error is kotlinx.coroutines.CancellationException) throw error
-                Log.w(TAG, "Fusion edge analysis failed: ${error.javaClass.simpleName}")
+                state.status[key] = "Decode failed: ${error.javaClass.simpleName}"
+                Log.w(TAG, "NeuralFuse edge analysis failed: ${error.javaClass.simpleName}")
             } finally {
                 state.retryAt[key] = android.os.SystemClock.elapsedRealtime() + 4_000L
                 state.pending.remove(key)
@@ -151,7 +223,7 @@ class AcousticSignatureExtractor @Inject constructor(
 
     /** Synced lyric lines are the only vocal evidence trusted; audio-only guesses were noise. */
     private suspend fun vocalSpans(track: PlayableTrack, durationMs: Long): List<VocalSpan>? {
-        val lyrics = runCatching {
+        val lyrics = try {
             lyricsRepository.get().getLyrics(
                 title = track.title,
                 artist = track.artist,
@@ -159,7 +231,10 @@ class AcousticSignatureExtractor @Inject constructor(
                 durationSeconds = (durationMs / 1000).toInt(),
                 videoId = track.videoId,
             )
-        }.getOrNull() as? LyricsResult.Success ?: return null
+        } catch (error: Exception) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            null
+        } as? LyricsResult.Success ?: return null
         if (!lyrics.isSynced) return null
         val lines = lyrics.lines.filter { it.text.isNotBlank() }.sortedBy { it.timeMs }
         return lines.mapIndexed { index, line ->

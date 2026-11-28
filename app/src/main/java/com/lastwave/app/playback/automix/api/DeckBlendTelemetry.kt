@@ -107,6 +107,11 @@ data class DeckBlendTelemetry(
     val incomingGain: Float? = null,
     val beatSyncLost: Boolean = false,
     val effectsAvailable: Boolean = false,
+    val outgoingAnalysis: String? = null,
+    val incomingAnalysis: String? = null,
+    val continuityStatus: String? = null,
+    val rhythmPrepared: Boolean = false,
+    val rhythmRendered: Boolean = false,
 ) {
     val isBlendingActive: Boolean
         get() = phase == BlendPhase.BLENDING

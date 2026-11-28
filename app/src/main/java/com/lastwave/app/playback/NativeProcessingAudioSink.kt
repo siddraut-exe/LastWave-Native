@@ -190,6 +190,8 @@ class NativeProcessingAudioSink(
     var hapticsAnalyzer: com.lastwave.app.playback.haptics.MusicHapticsAnalyzer? = null
     /** AutoMix EQ, kick timing and level on the processed float output; idle outside a mix. */
     val autoMixTaps = com.lastwave.app.playback.automix.engine.DeckTaps()
+    val neuralFuseTapsAvailable: Boolean
+        get() = processingActive && !bitPerfectRequested && !usbExclusive && !internalActive
     /** Renderer timestamps minus this are media time, the clock AutoMix schedules in. */
     private var streamOffsetUs = 0L
     /** Buffer already analysed: Media3 retries the same object until consumed. */
@@ -1082,6 +1084,7 @@ class NativeProcessingAudioSink(
         autoMixTaps.kicks.process(output, outputChannelCount, processor.nativeOutputSampleRate, mediaUs)
         autoMixTaps.eq.process(output, outputChannelCount, processor.nativeOutputSampleRate, mediaUs)
         autoMixTaps.echo.process(output, outputChannelCount, processor.nativeOutputSampleRate, mediaUs)
+        autoMixTaps.rhythm.process(output, outputChannelCount, processor.nativeOutputSampleRate, mediaUs)
         autoMixTaps.level.process(output, outputChannelCount, processor.nativeOutputSampleRate)
     }
 
@@ -1882,6 +1885,7 @@ class NativeProcessingAudioSink(
         runCatching { hapticsAnalyzer?.flush() }
         runCatching { rhythmAnalyzer.flush() }
         autoMixTaps.echo.clear()
+        autoMixTaps.rhythm.clear()
         autoMixTaps.eq.resetFilter()
         autoMixTaps.kicks.reset()
         clearPending()

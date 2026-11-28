@@ -8,6 +8,7 @@ import kotlin.math.exp
 class DeckTaps {
     val eq = DeckEqStage()
     val echo = NeuralEchoStage()
+    val rhythm = com.lastwave.app.playback.neuralfuse.NeuralFuseRhythmStage()
     val kicks = KickTap()
     val level = LevelMeter()
 }

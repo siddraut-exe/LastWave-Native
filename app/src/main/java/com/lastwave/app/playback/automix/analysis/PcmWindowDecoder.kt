@@ -24,7 +24,7 @@ class AnalysisInput(val factory: DataSource.Factory, val dataSpec: DataSpec)
 
 /** Decodes stretches of a stream to mono float PCM at ~11 kHz with exact media timestamps. */
 internal class PcmWindowDecoder(input: AnalysisInput) : Closeable {
-    class Window(val pcm: FloatArray, val sampleRate: Int, val startMs: Double)
+    class Window(val pcm: FloatArray, val sampleRate: Int, val startMs: Double, val channels: Int = 1)
 
     private val source = DataSourceMedia(input)
     private val extractor = MediaExtractor()
@@ -46,7 +46,8 @@ internal class PcmWindowDecoder(input: AnalysisInput) : Closeable {
         }
     }
 
-    suspend fun decode(fromMs: Long, lengthMs: Long): Window? {
+    suspend fun decode(fromMs: Long, lengthMs: Long, stereo: Boolean = false): Window? {
+        if (stereo && lengthMs !in 1L..8_000L) return null
         val fromUs = fromMs.coerceAtLeast(0L) * 1000
         val untilUs = fromUs + lengthMs * 1000
         val mime = format.getString(MediaFormat.KEY_MIME) ?: return null
@@ -55,19 +56,20 @@ internal class PcmWindowDecoder(input: AnalysisInput) : Closeable {
             codec.configure(format, null, null, 0)
             codec.start()
             extractor.seekTo(fromUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-            return drain(codec, fromUs, untilUs)
+            return drain(codec, fromUs, untilUs, stereo)
         } finally {
             runCatching { codec.stop() }
             runCatching { codec.release() }
         }
     }
 
-    private suspend fun drain(codec: MediaCodec, fromUs: Long, untilUs: Long): Window? {
+    private suspend fun drain(codec: MediaCodec, fromUs: Long, untilUs: Long, stereo: Boolean): Window? {
         var rate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
         var channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
         var encoding = AudioFormat.ENCODING_PCM_16BIT
-        var decimation = decimationFor(rate)
-        var output = FloatArray(((untilUs - fromUs) * rate / 1_000_000 / decimation + 1024).toInt())
+        if (rate !in 8000..384000 || channels !in 1..8 || (stereo && (channels > 2 || rate > 192000))) return null
+        var decimation = if (stereo) 1 else decimationFor(rate)
+        var output = FloatArray(((untilUs - fromUs) * rate / 1_000_000 / decimation + 1024).toInt() * (if (stereo) 2 else 1))
         var written = 0
         var startUs = -1L
         var accumulator = 0.0
@@ -100,7 +102,9 @@ internal class PcmWindowDecoder(input: AnalysisInput) : Closeable {
                 } else {
                     AudioFormat.ENCODING_PCM_16BIT
                 }
-                if (written == 0) decimation = decimationFor(rate)
+                if (rate !in 8000..384000 || channels !in 1..8 || (stereo && (channels > 2 || rate > 192000))) return null
+                if (written != 0) return null // a mid-window format change invalidates timestamps
+                decimation = if (stereo) 1 else decimationFor(rate)
                 continue
             }
             if (index < 0) {
@@ -110,16 +114,29 @@ internal class PcmWindowDecoder(input: AnalysisInput) : Closeable {
             }
             idleAfterInput = 0
             val buffer = codec.getOutputBuffer(index)!!.order(ByteOrder.nativeOrder())
+            if (rate <= 0 || channels !in 1..8 || encoding !in listOf(AudioFormat.ENCODING_PCM_FLOAT, AudioFormat.ENCODING_PCM_16BIT)) {
+                codec.releaseOutputBuffer(index, false)
+                return null
+            }
             val frameBytes = channels * if (encoding == AudioFormat.ENCODING_PCM_FLOAT) 4 else 2
             val frames = info.size / frameBytes
             var frame = 0
             // Samples decoded from the preceding sync point are dropped to the exact start.
             if (info.presentationTimeUs < fromUs) {
-                frame = ((fromUs - info.presentationTimeUs) * rate / 1_000_000).toInt().coerceAtMost(frames)
+                frame = (((fromUs - info.presentationTimeUs) * rate + 999_999L) / 1_000_000).toInt().coerceAtMost(frames)
             }
             if (startUs < 0 && frame < frames) startUs = info.presentationTimeUs + frame * 1_000_000L / rate
             val base = info.offset
-            while (frame < frames) {
+            while (frame < frames && info.presentationTimeUs + frame * 1_000_000L / rate < untilUs) {
+                if (stereo) {
+                    if (written + 2 > output.size) output = output.copyOf(output.size * 2)
+                    for (ch in 0..1) {
+                        val at = base + (frame * channels + minOf(ch, channels - 1)) * (frameBytes / channels)
+                        output[written++] = if (encoding == AudioFormat.ENCODING_PCM_FLOAT) buffer.getFloat(at) else buffer.getShort(at) / 32768f
+                    }
+                    frame++
+                    continue
+                }
                 var mono = 0.0
                 for (channel in 0 until channels) {
                     val position = base + (frame * channels + channel) * (frameBytes / channels)
@@ -144,7 +161,7 @@ internal class PcmWindowDecoder(input: AnalysisInput) : Closeable {
             if (endOfStream || bufferEndUs >= untilUs) break
         }
         if (startUs < 0 || written == 0) return null
-        return Window(output.copyOf(written), rate / decimation, startUs / 1000.0)
+        return Window(output.copyOf(written), rate / decimation, startUs / 1000.0, if (stereo) 2 else 1)
     }
 
     override fun close() {
@@ -182,6 +199,7 @@ private class DataSourceMedia(private val input: AnalysisInput) : MediaDataSourc
             while (position < offset) {
                 val read = open.read(skipBuffer, 0, minOf(skipBuffer.size.toLong(), offset - position).toInt())
                 if (read == C.RESULT_END_OF_INPUT) return -1
+                if (read <= 0) throw IOException("Analysis data source made no progress")
                 position += read
             }
         }

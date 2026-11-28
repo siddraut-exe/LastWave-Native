@@ -807,7 +807,7 @@ class SettingsViewModel @Inject constructor(
         if (enabled) settingsPreferences.setCrossfadeEnabled(false)
     }
 
-    fun setFusionEnabled(enabled: Boolean) = launchSettingsAction("update NeuralMix") {
+    fun setFusionEnabled(enabled: Boolean) = launchSettingsAction("update NeuralFuse") {
         if (enabled && misc.value.isBitPerfectEnabled) return@launchSettingsAction
         if (enabled) settingsPreferences.setCrossfadeEnabled(false)
         autoMixPreferences.setFusionEnabled(enabled)

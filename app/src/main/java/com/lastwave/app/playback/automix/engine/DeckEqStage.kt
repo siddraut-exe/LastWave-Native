@@ -38,13 +38,14 @@ class EqAutomation(val atUs: Long, val from: Float, val to: Float, val rampUs: L
  * so a schedule survives seeks and pre-buffered audio lands on the right side.
  */
 class DeckEqStage {
-    private class Command(val bass: EqAutomation?, val treble: EqAutomation?, val restoreUs: Long = NONE)
+    private class Command(val bass: EqAutomation?, val treble: EqAutomation?, val restoreUs: Long = NONE, val bassCutHz: Double = BASS_CUT_HZ)
 
     private val command = AtomicReference<Command?>(null)
     private var seen: Command? = null
     private var bass: EqAutomation? = null
     private var treble: EqAutomation? = null
     private var bassLevel = 1f
+    private var bassCutHz = BASS_CUT_HZ
     private var trebleLevel = 1f
     /** 0 = dry signal, 1 = filtered path; slewed so engaging and releasing never step. */
     private var engagement = 0f
@@ -53,8 +54,8 @@ class DeckEqStage {
     private val lowPass = Biquad()
 
     /** Replaces both bands' automation; a null band stays open. */
-    fun schedule(bass: EqAutomation?, treble: EqAutomation?) {
-        command.set(Command(bass, treble))
+    fun schedule(bass: EqAutomation?, treble: EqAutomation?, bassCutHz: Double = BASS_CUT_HZ) {
+        command.set(Command(bass, treble, bassCutHz = bassCutHz.takeIf { it.isFinite() }?.coerceIn(150.0,1200.0) ?: BASS_CUT_HZ))
     }
 
     /** Opens both bands from wherever they are now, without a step. */
@@ -83,6 +84,7 @@ class DeckEqStage {
                     bass = null
                     treble = null
                     bassLevel = 1f
+                    bassCutHz = BASS_CUT_HZ
                     trebleLevel = 1f
                     engagement = 0f
                 }
@@ -92,6 +94,7 @@ class DeckEqStage {
                 }
                 else -> {
                     bass = requested.bass
+                    bassCutHz = requested.bassCutHz
                     treble = requested.treble
                 }
             }
@@ -118,7 +121,7 @@ class DeckEqStage {
             val wanted = if (needsFilter(bass, bassNow, timeUs) || needsFilter(treble, trebleNow, timeUs)) 1f else 0f
             engagement = if (wanted > engagement) minOf(wanted, engagement + engageStep) else maxOf(wanted, engagement - engageStep)
             if (frame % COEFFICIENT_BLOCK == 0) {
-                highPass.tune(sampleRate, BASS_OPEN_HZ * (BASS_CUT_HZ / BASS_OPEN_HZ).pow(1.0 - bassNow), highPass = true)
+                highPass.tune(sampleRate, BASS_OPEN_HZ * (bassCutHz / BASS_OPEN_HZ).pow(1.0 - bassNow), highPass = true)
                 lowPass.tune(sampleRate, TREBLE_OPEN_HZ * (TREBLE_CUT_HZ / TREBLE_OPEN_HZ).pow(1.0 - trebleNow), highPass = false)
             }
             for (channel in 0 until channelCount) {

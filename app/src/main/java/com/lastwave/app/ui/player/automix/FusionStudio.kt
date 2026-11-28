@@ -36,10 +36,11 @@ internal fun FusionStudio(telemetry: DeckBlendTelemetry, preview: AutoMixWavefor
     val live = telemetry.phase == BlendPhase.BLENDING
     val complete = telemetry.phase == BlendPhase.MIX_COMPLETED
     val name = when {
+        telemetry.rhythmRendered && live -> "Rhythm Bridge · PCM overlay"
         telemetry.beatSyncLost -> "Sync lost · fade continues"
         view.echoDelayUs != null -> "Echo Out"
         view.style == TransitionStyle.HARMONIC_BEATMIX -> "Beat-aware blend"
-        view.style == TransitionStyle.SPECTRAL_SWEEP -> "Bass exchange"
+        view.style == TransitionStyle.SPECTRAL_SWEEP -> "Filter fade"
         else -> "Cinematic fade"
     }
     Column(modifier.background(Brush.verticalGradient(listOf(Color(0xFF151E18), StudioSurface)))) {
@@ -53,18 +54,24 @@ internal fun FusionStudio(telemetry: DeckBlendTelemetry, preview: AutoMixWavefor
                         FusionCover(view.outgoing, "Outgoing", telemetry.outgoingGain, From, Modifier.weight(1f))
                         FusionCover(view.incoming, "Incoming", telemetry.incomingGain, To, Modifier.weight(1f))
                     }
+                    FusionWaveform(view, progress)
                     FusionBar(progress, From)
                     Text("${(progress * view.overlapMs / 1000).toInt()} / ${view.overlapMs / 1000} s", color = StudioContent)
                     Text("Transition sequence", color = StudioContent, style = MaterialTheme.typography.titleSmall)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        for ((label, enabled) in listOf("Prepare" to true, "Sync" to (view.downbeatMs != null && !telemetry.beatSyncLost),
+                        for ((label, enabled) in listOf("Prep" to true, "Sync" to (view.downbeatMs != null && !telemetry.beatSyncLost),
                             (if (view.echoDelayUs != null) "Echo" else "Bass") to ((view.bassSwapAtMs != null || view.echoDelayUs != null) && (!live || telemetry.effectsAvailable)), "Fade" to true)) {
                             Box(Modifier.weight(1f).clip(RoundedCornerShape(10.dp)).background(Panel).padding(8.dp), contentAlignment = Alignment.Center) {
-                                Text(label, color = if (enabled) From else StudioContent.copy(alpha = .4f), style = MaterialTheme.typography.labelSmall)
+                                Text(label, color = if (enabled) From else StudioContent.copy(alpha = .4f), style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
-                    Text("Two-deck preview · Rhythm Bridge is not enabled on this backend", color = StudioContent.copy(alpha = .65f), style = MaterialTheme.typography.bodySmall)
+                    Text(when {
+                        telemetry.rhythmRendered -> "Rhythm Bridge · source PCM rendered"
+                        telemetry.rhythmPrepared -> "Rhythm loop prepared; awaiting execution"
+                        else -> "Rhythm Bridge requires an eligible percussion-rich loop and compatible timing"
+                    }, color = StudioContent.copy(alpha = .75f), style = MaterialTheme.typography.bodySmall)
+                    telemetry.continuityStatus?.let { Text(it, color = From, style = MaterialTheme.typography.labelMedium) }
                 }
                 1 -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -72,13 +79,19 @@ internal fun FusionStudio(telemetry: DeckBlendTelemetry, preview: AutoMixWavefor
                     JourneyLine("Prepare audio", "Actual next track, queue unchanged", live || complete)
                     JourneyLine("Tempo alignment", if (telemetry.beatSyncLost) "Lost synchronization" else if (view.downbeatMs != null) "Requested; not a measured lock" else "Not required", false)
                     val swap = view.bassSwapAtMs
-                    if (swap != null) JourneyLine("Bass exchange", if (live && !telemetry.effectsAvailable) "Unavailable" else "Planned at ${(swap - view.cueOutMs) / 1000.0}s", complete)
+                    if (swap != null) JourneyLine(if (view.style == TransitionStyle.SPECTRAL_SWEEP) "Filter fade" else "Bass exchange", if (live && !telemetry.effectsAvailable) "Unavailable" else "Planned at ${(swap - view.cueOutMs) / 1000.0}s", complete)
                     if (view.echoDelayUs != null) JourneyLine("Echo tail", "Planned delay ${view.echoDelayUs / 1000} ms", complete)
                     JourneyLine("Gain handover", "${view.overlapMs / 1000.0}s planned overlap", complete)
                     JourneyLine("Restore", "Return normal playback parameters", false)
-                    Text("Rhythm layer: unavailable on two-deck backend", color = StudioContent.copy(alpha=.65f))
+                    JourneyLine("Rhythm Bridge", when {
+                        telemetry.rhythmRendered -> "PCM overlay rendered on incoming deck"
+                        telemetry.rhythmPrepared -> "Prepared; not yet confirmed rendered"
+                        else -> "No verified loop or processed route"
+                    }, complete && telemetry.rhythmRendered)
+                    telemetry.outgoingAnalysis?.let { Text("Outgoing: $it", color = StudioContent.copy(alpha=.75f)) }
+                    telemetry.incomingAnalysis?.let { Text("Incoming: $it", color = StudioContent.copy(alpha=.75f)) }
                 }
-                else -> Column(Modifier.fillMaxSize().padding(8.dp)) {
+                else -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Engineering · planned curves", color = From, style = MaterialTheme.typography.titleSmall)
                     Canvas(Modifier.fillMaxWidth().height(55.dp)) {
                         var a = Offset(0f, size.height)
@@ -93,8 +106,9 @@ internal fun FusionStudio(telemetry: DeckBlendTelemetry, preview: AutoMixWavefor
                         }
                         drawLine(Color.White, Offset(size.width*progress,0f),Offset(size.width*progress,size.height),1.dp.toPx())
                     }
+                    telemetry.continuityStatus?.let { Text(it, color = From, style = MaterialTheme.typography.labelSmall) }
                     Text("BPM ${view.outgoing.bpm?.let { "%.1f".format(it) } ?: "Unavailable"} → ${view.incoming.bpm?.let { "%.1f".format(it) } ?: "Unavailable"}", color = StudioContent)
-                    AutoMixDeckView(view, head, Modifier.weight(1f).fillMaxWidth(), status, preview.outgoingStatus, preview.incomingStatus)
+                    AutoMixDeckView(view, head, Modifier.fillMaxWidth().height(340.dp), status, preview.outgoingStatus, preview.incomingStatus)
                 }
             }
         }
@@ -125,5 +139,39 @@ internal fun FusionStudio(telemetry: DeckBlendTelemetry, preview: AutoMixWavefor
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Panel).padding(12.dp)) {
         Text((if (done) "✓  " else "·  ")+title,color=From)
         Text(description,color=StudioContent.copy(alpha=.75f),style=MaterialTheme.typography.bodySmall)
+    }
+}
+
+/** Decoded spectral envelopes mapped to each deck's media cue; not a synthetic or live scope. */
+@Composable private fun FusionWaveform(view: MixView, progress: Float) {
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Panel).padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("Decoded transition audio", color = StudioContent, style = MaterialTheme.typography.labelMedium)
+        Canvas(Modifier.fillMaxWidth().height(86.dp)) {
+            val count = 96
+            val lanes = listOf(view.outgoing, view.incoming)
+            for (lane in 0..1) {
+                val deck = lanes[lane]
+                val center = size.height * (if (lane == 0) .25f else .75f)
+                val color = if (lane == 0) From else To
+                drawLine(color.copy(alpha=.18f), Offset(0f,center),Offset(size.width,center))
+                for(i in 0 until count) {
+                    val t = (i+.5) / count
+                    val ms = if (lane == 0) view.cueOutMs + t*view.overlapMs else view.cueInMs + t*view.overlapMs*view.tempoRatio
+                    val idx = kotlin.math.floor((ms-deck.bandsStartMs)/com.lastwave.app.playback.automix.analysis.BAND_COLUMN_MS).toInt()
+                    val packed = deck.bands.getOrNull(idx) ?: continue
+                    val amp = maxOf((packed ushr 16) and 255,(packed ushr 8) and 255,packed and 255)/255f
+                    val x = size.width*(i+.5f)/count
+                    val h = amp*size.height*.20f
+                    drawLine(color,Offset(x,center-h),Offset(x,center+h),strokeWidth=(size.width/count*.65f).coerceAtLeast(1f))
+                }
+            }
+            val x = progress.coerceIn(0f,1f)*size.width
+            drawLine(Color.White.copy(alpha=.8f),Offset(x,0f),Offset(x,size.height),1.dp.toPx())
+        }
+        if (view.outgoing.bands.isEmpty() || view.incoming.bands.isEmpty()) {
+            val missing = if(view.outgoing.bands.isEmpty() && view.incoming.bands.isEmpty()) "Both decks" else if(view.outgoing.bands.isEmpty()) "Outgoing" else "Incoming"
+            Text("$missing: decoded waveform unavailable", color=StudioContent.copy(alpha=.7f),style=MaterialTheme.typography.labelSmall)
+        }
     }
 }

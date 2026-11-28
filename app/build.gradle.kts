@@ -397,7 +397,7 @@ android {
         debug {
             isDebuggable = true
             applicationIdSuffix = ".neuralmix"
-            versionNameSuffix = "-NeuralMix"
+            versionNameSuffix = "-NeuralFuse"
         }
     }
 

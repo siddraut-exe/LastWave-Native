@@ -916,14 +916,14 @@ fun SettingsScreen(
                                 icon = QualityGlyphs.AutoMix,
                                 iconContainer = MaterialTheme.colorScheme.primaryContainer,
                                 iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                title = "NeuralMix 2.0 (preview)",
+                                title = "NeuralFuse",
                                 subtitle = if (misc.isBitPerfectEnabled) "Unavailable in Bit-Perfect mode"
-                                    else "Adaptive two-track transitions and swipeable Studio; rhythm layer not enabled",
+                                    else "Adaptive DJ transitions, eligible PCM rhythm bridges and swipeable Studio",
                                 checked = hfSettings.fusionEnabled,
                                 onCheckedChange = viewModel::setFusionEnabled,
                                 enabled = !misc.isBitPerfectEnabled,
                                 position = position,
-                                isHighlighted = highlightedSettingId == "audio.neuralmix",
+                                isHighlighted = highlightedSettingId == "audio.neuralfuse",
                             )
                         }
                         if (hfSettings.autoMixEnabled) {

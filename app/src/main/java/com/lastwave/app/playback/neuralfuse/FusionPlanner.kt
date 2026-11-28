@@ -1,4 +1,4 @@
-package com.lastwave.app.playback.neuralmix
+package com.lastwave.app.playback.neuralfuse
 
 import com.lastwave.app.playback.MediaType
 import com.lastwave.app.playback.automix.api.CamelotKey
@@ -21,8 +21,12 @@ object FusionPlanner {
             input.outgoing.trackNumber?.let { it + 1 == input.incoming.trackNumber } == true)
             return MixBypass("album continuity")
         if (input.userSpeed != 1f || input.userPitch != 1f) return MixBypass("custom speed or pitch")
-        val out = input.outgoingSignature?.outro
-        val inc = input.incomingSignature?.intro
+        val out = input.outgoingSignature?.outro?.takeIf {
+            abs(input.outgoingSignature.durationMs - input.outgoingDurationMs) <= 1500L
+        }
+        val inc = input.incomingSignature?.intro?.takeIf {
+            input.incomingDurationMs <= 0L || abs(input.incomingSignature.durationMs - input.incomingDurationMs) <= 1500L
+        }
         if (out != null && inc != null && abs((input.outgoingSignature?.durationMs ?: 0L) - input.outgoingDurationMs) <= 1500L) {
             beatPlan(input, out, inc)?.let { return it }
         }
@@ -34,11 +38,17 @@ object FusionPlanner {
             out.endMs >= input.outgoingDurationMs - 1250L) (a.beatMs * 1000).roundToLong().coerceIn(120_000L,750_000L)
             else null
         // Missing BPM, failed analysis or unsafe blend: no speculative trimming.
-        val duration = minOf(if (echo != null) 3_500L else 6_000L, input.outgoingDurationMs / 5,
+        val spectral = echo == null && input.settings.spectralFilterSweepsEnabled &&
+            out?.bands?.isNotEmpty() == true && inc?.bands?.isNotEmpty() == true &&
+            out.audibleEndMs != null && inc.audibleStartMs != null &&
+            out.endMs >= input.outgoingDurationMs - 1250L && inc.startMs <= 750L
+        val duration = minOf(if (echo != null) 3_500L else if (spectral) 8_000L else 6_000L, input.outgoingDurationMs / 5,
             if (input.incomingDurationMs > 0) input.incomingDurationMs / 5 else 6_000L)
         if (duration < 500L) return MixBypass("insufficient fade window")
         return MixPlan(input.outgoingDurationMs - duration, 0, duration,
-            MixShape.CINEMATIC, TransitionStyle.PERCEPTUAL_FADE, vocalSafe = false, echoDelayUs = echo)
+            MixShape.CINEMATIC, if (spectral) TransitionStyle.SPECTRAL_SWEEP else TransitionStyle.PERCEPTUAL_FADE,
+            bassSwapAtMs = if (spectral) input.outgoingDurationMs - duration / 2 else null,
+            bassSwapRampMs = if (spectral) duration / 2 else 0L, vocalSafe = false, echoDelayUs = echo)
     }
 
     private fun beatPlan(input: PlanInput, out: WindowAnalysis, inc: WindowAnalysis): MixPlan? {
@@ -85,6 +95,12 @@ object FusionPlanner {
                 outGrid = a, inGrid = b, bars = count)
         }
         return null
+    }
+
+    fun rhythmHarmonyAllowed(out: WindowAnalysis?, inc: WindowAnalysis?): Boolean {
+        val a = out?.camelotKey?.takeIf { out.keyConfidence >= .65f }?.let(::CamelotKey) ?: return false
+        val b = inc?.camelotKey?.takeIf { inc.keyConfidence >= .65f }?.let(::CamelotKey) ?: return false
+        return a.isValid && b.isValid && AutoMixCamelotClassifier.evaluateCompatibility(a,b).tier == HarmonicCompatibilityTier.PERFECT_LOCK
     }
 
     private fun usable(grid: BeatGrid): Boolean = grid.bpm.isFinite() && grid.bpm in 70f..180f &&

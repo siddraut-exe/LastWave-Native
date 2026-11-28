@@ -76,6 +76,12 @@ class DualDeckTransportCoordinator @Inject constructor(
         var pausedAtMs = 0L
         var pausedTotalMs = 0L
         var handedOver = false
+        val outgoingMediaId = outgoing.currentMediaItem?.mediaId
+        val incomingMediaId = incoming.currentMediaItem?.mediaId
+        var incomingAdvanced = false
+        var lastIncomingPosition = incoming.currentPosition
+        var lastIncomingAdvanceAt = startedAtMs
+        var continuityRecovering = false
         var job: Job? = null
     }
 
@@ -102,6 +108,9 @@ class DualDeckTransportCoordinator @Inject constructor(
     var analysisInput: ((MediaItem) -> AnalysisInput?)? = null
     /** The deck's AutoMix taps; null when its sink is not on the processed float path. */
     var deckSink: ((ExoPlayer) -> DeckTaps?)? = null
+    var fusionDeckSink: ((ExoPlayer) -> DeckTaps?)? = null
+    private fun taps(deck: ExoPlayer, fusion: Boolean = settings.fusionEnabled): DeckTaps? =
+        if (fusion) fusionDeckSink?.invoke(deck) else deckSink?.invoke(deck)
 
     private var pairKey: String? = null
     private var decision: MixDecision? = null
@@ -152,6 +161,7 @@ class DualDeckTransportCoordinator @Inject constructor(
             } else {
                 if (active.pausedAtMs > 0L) active.pausedTotalMs += SystemClock.elapsedRealtime() - active.pausedAtMs
                 active.pausedAtMs = 0L
+                active.lastIncomingAdvanceAt = SystemClock.elapsedRealtime()
                 active.outgoing.play()
                 active.incoming.play()
             }
@@ -205,8 +215,8 @@ class DualDeckTransportCoordinator @Inject constructor(
         if (!settings.fusionEnabled && tick.positionMs < tick.durationMs / 4 && remaining > LOOK_AHEAD_MS) return
 
         if (settings.fusionEnabled) {
-            analysisInput?.invoke(currentItem)?.let { analyzer.requestFusionEdge(outKey, current, it, true, tick.durationMs) }
             analysisInput?.invoke(nextItem)?.let { analyzer.requestFusionEdge(inKey, next, it, false, next.durationMs ?: 0L) }
+            analysisInput?.invoke(currentItem)?.let { analyzer.requestFusionEdge(outKey, current, it, true, tick.durationMs) }
         } else {
             requestAnalysis(outKey, current, currentItem)
             requestAnalysis(inKey, next, nextItem)
@@ -215,8 +225,9 @@ class DualDeckTransportCoordinator @Inject constructor(
         val inSignature = if (settings.fusionEnabled) analyzer.fusionSignature(inKey) else analyzer.signature(inKey)
         // Mid-glide after a beatmix the deck runs at the matched tempo, not the user's.
         val userParameters = userParametersFor(tick.primary) ?: tick.primary.playbackParameters
-        val inputs = "${outSignature != null}|${inSignature != null}|${tick.durationMs / 1_000}|" +
-            "${userParameters.speed}|${userParameters.pitch}"
+        val actualIncomingDuration = tick.standby?.takeIf { it.currentMediaItem?.localConfiguration == nextItem.localConfiguration }?.duration?.takeIf { it > 0L }
+        val inputs = (if (settings.fusionEnabled) "${outSignature?.hashCode()}|${inSignature?.hashCode()}|" else "${outSignature != null}|${inSignature != null}|") + "${tick.durationMs / 1_000}|" +
+            "${userParameters.speed}|${userParameters.pitch}|${if (settings.fusionEnabled) actualIncomingDuration else null}"
         val settled = if (settings.fusionEnabled) analyzer.fusionSettled(outKey) && analyzer.fusionSettled(inKey)
             else analyzer.isSettled(outKey) && analyzer.isSettled(inKey)
         if (inputs != decisionInputs && (settled || remaining <= DECIDE_BY_REMAINING_MS)) {
@@ -225,64 +236,87 @@ class DualDeckTransportCoordinator @Inject constructor(
                     outgoing = current,
                     incoming = next,
                     outgoingDurationMs = tick.durationMs,
-                    incomingDurationMs = inSignature?.durationMs ?: next.durationMs ?: 0L,
+                    incomingDurationMs = if (settings.fusionEnabled) actualIncomingDuration ?: inSignature?.durationMs ?: next.durationMs ?: 0L
+                    else inSignature?.durationMs ?: next.durationMs ?: 0L,
                     outgoingSignature = outSignature,
                     incomingSignature = inSignature,
                     settings = settings,
                     userSpeed = userParameters.speed,
                     userPitch = userParameters.pitch,
                 )
-            decision = (if (settings.fusionEnabled) com.lastwave.app.playback.neuralmix.FusionPlanner.plan(input)
+            decision = (if (settings.fusionEnabled) com.lastwave.app.playback.neuralfuse.FusionPlanner.plan(input)
                 else TransitionPlanner.plan(input)).also { logDecision(current, next, it) }
             planContext = PlanContext(current, next, tick.durationMs, outSignature, inSignature)
             cuedStandbyFor = null
         }
         publishPlan(next)
+        if (settings.fusionEnabled) _telemetry.update { it.copy(outgoingAnalysis = analyzer.fusionStatus(outKey), incomingAnalysis = analyzer.fusionStatus(inKey)) }
 
         val plan = decision as? MixPlan ?: return
+        val rhythmEligible = settings.fusionEnabled && plan.beatLocked && plan.vocalSafe && com.lastwave.app.playback.neuralfuse.FusionPlanner.rhythmHarmonyAllowed(outSignature?.outro, inSignature?.intro) &&
+            abs(plan.tempoRatio - 1f) <= .01f && plan.overlapMs >= 4_000L
+        if (rhythmEligible && remaining > 18_000L) analysisInput?.invoke(currentItem)?.let { analyzer.requestFusionLoop(outKey, it) }
+        val loop = if (rhythmEligible) analyzer.fusionLoop(outKey) else null
+        if (settings.fusionEnabled) _telemetry.update { it.copy(rhythmPrepared = loop != null) }
         val standby = tick.standby ?: return
         val standbyItem = standby.currentMediaItem ?: return
         if (standbyItem.mediaId != nextItem.mediaId) return
-        if (settings.fusionEnabled && analysisKey(standbyItem) != analysisKey(nextItem)) return
+        if (settings.fusionEnabled && fusionKey(standbyItem) != fusionKey(nextItem)) return
         val startIn = (plan.cueInMs - (if (plan.beatLocked) LOCK_LEAD_MS * plan.tempoRatio else 0f).toLong())
             .coerceAtLeast(0L)
         // Cue the standby while it is still idle so it is buffered at the cue point, not at 0:00.
         if (cuedStandbyFor != pair && !standby.isPlaying) {
-            if (abs(standby.currentPosition - startIn) > CUE_TOLERANCE_MS) standby.seekTo(startIn)
+            val needsSeek = abs(standby.currentPosition - startIn) > CUE_TOLERANCE_MS
+            if (needsSeek) standby.seekTo(startIn)
             cuedStandbyFor = pair
             // The outgoing deck's kicks are measured ahead of the mix; the
             // incoming one's during the silent lock-in.
-            if (plan.beatLocked) armedKicks = deckSink?.invoke(tick.primary)?.kicks?.also { it.enabled = true }
+            if (plan.beatLocked) armedKicks = taps(tick.primary)?.kicks?.also { it.enabled = true }
+            if (settings.fusionEnabled && needsSeek) return // wait for the post-seek readiness on a later tick
         }
         if (transportPaused || !tick.primary.playWhenReady || standby.playbackState != Player.STATE_READY) return
+        if (settings.fusionEnabled && (!tick.primary.isPlaying || standby.playerError != null ||
+            (standby.totalBufferedDuration < 500L && standby.duration - standby.bufferedPosition > 100L))) return
         val startOutAt = plan.cueOutMs - ((plan.cueInMs - startIn) / plan.tempoRatio).toLong()
         if (tick.positionMs < startOutAt) return
         var runPlan = if (tick.positionMs > plan.cueOutMs + LATE_START_TOLERANCE_MS) {
-            latePlan(plan, tick.positionMs) ?: return
+            latePlan(plan, tick.positionMs, tick.durationMs) ?: return
         } else {
             plan
         }
         // No EQ-capable processed sink: do not advertise or execute a bass swap.
         if (settings.fusionEnabled && runPlan.bassSwapAtMs != null &&
-            (deckSink?.invoke(tick.primary) == null || deckSink?.invoke(standby) == null)) {
+            (taps(tick.primary) == null || taps(standby) == null)) {
             runPlan = runPlan.copy(shape = MixShape.CINEMATIC, bassSwapAtMs = null,
                 bassSwapRampMs = 0L, style = if (runPlan.beatLocked) runPlan.style
                 else com.lastwave.app.playback.automix.api.TransitionStyle.PERCEPTUAL_FADE)
         }
-        if (settings.fusionEnabled && runPlan.echoDelayUs != null && deckSink?.invoke(tick.primary) == null)
+        if (settings.fusionEnabled && runPlan.echoDelayUs != null && taps(tick.primary) == null)
             runPlan = runPlan.copy(echoDelayUs = null)
         // A beat-locked deck starts where the outgoing song actually is, not where the tick expected it.
         val from = if (runPlan.beatLocked) runPlan.incomingTimeFor(tick.positionMs).coerceAtLeast(0L) else runPlan.cueInMs
-        start(tick.primary, standby, runPlan, from)
+        if (settings.fusionEnabled) {
+            // Never seek and start in the same tick. In a late beat cue, do not chase a moving target.
+            if (runPlan.beatLocked && abs(standby.currentPosition - from) > 100L) {
+                runPlan = latePlan(runPlan, tick.positionMs, tick.durationMs) ?: return
+                if (tick.positionMs < runPlan.cueOutMs) return
+            }
+            if (!runPlan.beatLocked && abs(standby.currentPosition - runPlan.cueInMs) > CUE_TOLERANCE_MS) {
+                standby.seekTo(runPlan.cueInMs)
+                return
+            }
+            start(tick.primary, standby, runPlan, standby.currentPosition, if (runPlan.beatLocked && abs(standby.currentPosition - from) <= 40L) loop else null)
+        } else start(tick.primary, standby, runPlan, from)
     }
 
     /** The user landed inside or past the window (seek, late resolve): a short clean fade from here. */
-    private fun latePlan(plan: MixPlan, positionMs: Long): MixPlan? {
-        val left = plan.endOutMs - positionMs
+    private fun latePlan(plan: MixPlan, positionMs: Long, durationMs: Long): MixPlan? {
+        val cue = if (settings.fusionEnabled) maxOf(positionMs, durationMs - LATE_FADE_MS) else positionMs
+        val left = (if (settings.fusionEnabled) durationMs else plan.endOutMs) - cue
         if (left < MIN_LATE_FADE_MS) return null
         val late = MixPlan(
-            cueOutMs = positionMs,
-            cueInMs = plan.cueInMs,
+            cueOutMs = cue,
+            cueInMs = if (settings.fusionEnabled) 0L else plan.cueInMs,
             overlapMs = minOf(left, LATE_FADE_MS),
             shape = if (settings.fusionEnabled) MixShape.CINEMATIC else MixShape.EQUAL_POWER,
             style = com.lastwave.app.playback.automix.api.TransitionStyle.PERCEPTUAL_FADE,
@@ -291,18 +325,20 @@ class DualDeckTransportCoordinator @Inject constructor(
         return late
     }
 
-    private fun start(outgoing: ExoPlayer, incoming: ExoPlayer, plan: MixPlan, startIn: Long) {
+    private fun start(outgoing: ExoPlayer, incoming: ExoPlayer, plan: MixPlan, startIn: Long,
+                      loop: com.lastwave.app.playback.neuralfuse.RhythmLoop? = null) {
         finishTempoGlide()
         val userParameters = outgoing.playbackParameters
-        val outSink = deckSink?.invoke(outgoing)
-        val inSink = deckSink?.invoke(incoming)
+        val outSink = taps(outgoing)
+        val inSink = taps(incoming)
         incoming.volume = 0f
-        if (abs(incoming.currentPosition - startIn) > CUE_TOLERANCE_MS) incoming.seekTo(startIn)
+        if (!settings.fusionEnabled && abs(incoming.currentPosition - startIn) > CUE_TOLERANCE_MS) incoming.seekTo(startIn)
         incoming.playbackParameters = if (plan.beatLocked) PlaybackParameters(plan.tempoRatio, 1f) else userParameters
         plan.bassSwapAtMs?.let { swapAt ->
             val rampUs = plan.bassSwapRampMs * 1000
             val swapInUs = plan.incomingTimeFor(swapAt) * 1000
-            outSink?.eq?.schedule(bass = EqAutomation(swapAt * 1000, 1f, 0f, rampUs), treble = null)
+            outSink?.eq?.schedule(bass = EqAutomation(swapAt * 1000, 1f, 0f, rampUs), treble = null,
+                bassCutHz = if (settings.fusionEnabled && plan.style == com.lastwave.app.playback.automix.api.TransitionStyle.SPECTRAL_SWEEP) 1200.0 else 150.0)
             // The incoming song enters on its mids: highs open over the first
             // half, the bass arrives on the swap downbeat.
             val trebleOpens = plan.shape == MixShape.BASS_SWAP
@@ -316,6 +352,8 @@ class DualDeckTransportCoordinator @Inject constructor(
             )
         }
         plan.echoDelayUs?.let { outSink?.echo?.schedule(plan.cueOutMs * 1000, plan.overlapMs * 1000, it) }
+        val rhythmScheduled = loop != null && outSink != null && inSink != null &&
+            inSink.rhythm.schedule(loop, plan.cueInMs * 1000, (plan.overlapMs * 1000 * plan.tempoRatio).toLong(), plan.tempoRatio)
         if (plan.beatLocked) {
             outSink?.kicks?.enabled = true
             inSink?.kicks?.enabled = true
@@ -334,6 +372,7 @@ class DualDeckTransportCoordinator @Inject constructor(
                 phase = BlendPhase.BLENDING,
                 fusion = started.fusion,
                 outgoingGain = outgoing.volume, incomingGain = incoming.volume,
+                rhythmPrepared = rhythmScheduled, rhythmRendered = false,
                 beatSyncLost = false, effectsAvailable = (plan.bassSwapAtMs != null && outSink != null && inSink != null) || (plan.echoDelayUs != null && outSink != null),
                 blendProgress = 0f,
                 activeTransitionStyle = plan.style,
@@ -350,7 +389,7 @@ class DualDeckTransportCoordinator @Inject constructor(
     }
 
     private suspend fun run(active: Session) {
-        val lock = if (active.plan.beatLocked) PhaseLock(active.plan, active.outgoingTaps?.kicks, active.incomingTaps?.kicks) else null
+        val lock = if (active.plan.beatLocked) PhaseLock(active.plan, active.outgoingTaps?.kicks, active.incomingTaps?.kicks, allowSeeks = !active.fusion) else null
         val level = LevelGuide(active.outgoingTaps?.level, active.incomingTaps?.level)
         while (scope.isActive) {
             delay(TICK_MS)
@@ -361,19 +400,70 @@ class DualDeckTransportCoordinator @Inject constructor(
             val outgoing = active.outgoing
             val incoming = active.incoming
             val elapsed = SystemClock.elapsedRealtime() - active.startedAtMs - active.pausedTotalMs
-            val outgoingDone = outgoing.playbackState == Player.STATE_ENDED || outgoing.playerError != null
+            val outgoingDone = outgoing.playbackState == Player.STATE_ENDED || outgoing.playerError != null ||
+                (active.fusion && active.handedOver && outgoing.currentMediaItem?.mediaId != active.outgoingMediaId)
             if (incoming.playerError != null) {
                 Log.w(TAG, "Incoming deck failed mid-blend", incoming.playerError)
                 endTransition()
                 return
             }
             val inPos = incoming.currentPosition
+            if (active.fusion) {
+                if (incoming.currentMediaItem?.mediaId != active.incomingMediaId ||
+                    (!active.handedOver && outgoing.currentMediaItem?.mediaId != active.outgoingMediaId)) {
+                    endTransition()
+                    return
+                }
+                val now = SystemClock.elapsedRealtime()
+                if (inPos > active.lastIncomingPosition) {
+                    active.incomingAdvanced = true
+                    active.lastIncomingAdvanceAt = now
+                }
+                active.lastIncomingPosition = inPos
+                val advancing = incoming.isPlaying && active.incomingAdvanced && now - active.lastIncomingAdvanceAt <= 350L
+                val stalledTooLong = elapsed > active.plan.overlapMs + LOCK_LEAD_MS + WATCHDOG_SLACK_MS
+                when (com.lastwave.app.playback.neuralfuse.ContinuityPolicy.action(advancing, outgoingDone, active.handedOver, stalledTooLong)) {
+                    com.lastwave.app.playback.neuralfuse.ContinuityAction.HOLD_OUTGOING -> {
+                        outgoing.volume = baseVolume
+                        incoming.volume = 0f
+                        if (!active.continuityRecovering && now - active.lastIncomingAdvanceAt > 350L) {
+                            active.outgoingTaps?.eq?.restore()
+                            active.incomingTaps?.eq?.restore()
+                            active.outgoingTaps?.echo?.clear()
+                            active.incomingTaps?.rhythm?.clear()
+                            active.continuityRecovering = true
+                        }
+                        _telemetry.update { it.copy(outgoingGain = baseVolume, incomingGain = 0f, continuityStatus = "Waiting for incoming playback", effectsAvailable = it.effectsAvailable && !active.continuityRecovering,
+                            rhythmRendered = false) }
+                        continue
+                    }
+                    com.lastwave.app.playback.neuralfuse.ContinuityAction.ABORT -> { endTransition(); return }
+                    com.lastwave.app.playback.neuralfuse.ContinuityAction.FINISH -> {
+                        // End-of-track escape: never leave the surviving deck at partial gain.
+                        complete(active)
+                        return
+                    }
+                    com.lastwave.app.playback.neuralfuse.ContinuityAction.WAIT_INCOMING -> {
+                        incoming.volume = baseVolume
+                        outgoing.volume = 0f
+                        _telemetry.update { it.copy(outgoingGain = 0f, incomingGain = baseVolume, continuityStatus = "Incoming buffering") }
+                        continue
+                    }
+                    com.lastwave.app.playback.neuralfuse.ContinuityAction.MIX -> Unit
+                }
+            }
             // Progress follows the incoming deck's own clock: if it stalls
             // buffering, the blend waits instead of fading into silence.
             val progress = ((inPos - active.plan.cueInMs).toFloat() /
                 (active.plan.overlapMs * active.plan.tempoRatio)).coerceIn(0f, 1f)
-            lock?.update(outgoing, incoming, progress)
-            val (outGain, inGain) = MixCurve.gains(progress, active.plan.shape)
+            if (!active.continuityRecovering) lock?.update(outgoing, incoming, progress)
+            val routesAvailable = !active.fusion || (taps(incoming, true) != null && taps(outgoing, true) != null)
+            if (active.fusion && (lock?.lost == true || active.continuityRecovering || !routesAvailable)) active.incomingTaps?.rhythm?.clear()
+            if (active.fusion && !routesAvailable) {
+                active.outgoingTaps?.eq?.clear(); active.incomingTaps?.eq?.clear()
+                active.outgoingTaps?.echo?.clear()
+            }
+            val (outGain, inGain) = MixCurve.gains(progress, if (active.continuityRecovering) MixShape.CINEMATIC else active.plan.shape)
             val correction = level.correction(progress, if (outgoingDone) 0f else outGain, inGain)
             // No shared output limiter on this backend. Conservative commanded sum only.
             val trim = if (active.fusion) minOf(correction, 1f / (outGain + inGain).coerceAtLeast(1f)) else correction
@@ -382,8 +472,11 @@ class DualDeckTransportCoordinator @Inject constructor(
             _telemetry.update { it.copy(blendProgress = progress,
                 outgoingGain = if (active.fusion) outgoing.volume else null,
                 incomingGain = if (active.fusion) incoming.volume else null,
-                beatSyncLost = active.fusion && lock?.lost == true) }
-            if (!active.handedOver && (progress >= MixCurve.handOverPoint(active.plan.shape) || outgoingDone)) {
+                beatSyncLost = active.fusion && lock?.lost == true,
+                continuityStatus = if (active.fusion) if (active.continuityRecovering) "Recovered · simple fade" else "Incoming playback advancing" else null,
+                rhythmRendered = active.fusion && active.incomingTaps?.rhythm?.rendered == true,
+                effectsAvailable = it.effectsAvailable && routesAvailable) }
+            if (!active.handedOver && (progress >= (if (active.fusion) .85f else MixCurve.handOverPoint(active.plan.shape)) || outgoingDone)) {
                 handOver(active)
             }
             // A deck that never starts must not hold the queue forever.
@@ -423,7 +516,7 @@ class DualDeckTransportCoordinator @Inject constructor(
         Log.i(TAG, "Blend complete")
         resetPlan(keepTelemetry = true)
         _telemetry.update { it.copy(phase = BlendPhase.MIX_COMPLETED, blendProgress = 1f,
-            outgoingGain = 0f, incomingGain = baseVolume, effectsAvailable = false) }
+            outgoingGain = 0f, incomingGain = baseVolume, effectsAvailable = false, rhythmPrepared = false) }
         scope.launch {
             delay(COMPLETED_BADGE_MS)
             if (session == null && _telemetry.value.phase == BlendPhase.MIX_COMPLETED) {
@@ -474,6 +567,7 @@ class DualDeckTransportCoordinator @Inject constructor(
             taps.kicks.enabled = false
             taps.level.enabled = false
             taps.echo.clear()
+            taps.rhythm.clear()
         }
     }
 
@@ -495,7 +589,9 @@ class DualDeckTransportCoordinator @Inject constructor(
         tempoRestore = scope.launch {
             for (step in 1..GLIDE_STEPS) {
                 delay(GLIDE_STEP_MS)
-                val speed = from + (target.speed - from) * step / GLIDE_STEPS
+                val fraction = step.toFloat() / GLIDE_STEPS
+                val eased = if (settings.fusionEnabled) fraction * fraction * (3f - 2f * fraction) else fraction
+                val speed = from + (target.speed - from) * eased
                 runCatching { deck.playbackParameters = PlaybackParameters(speed, target.pitch) }
             }
             tempoOwned = null
@@ -656,6 +752,7 @@ class DualDeckTransportCoordinator @Inject constructor(
         private val plan: MixPlan,
         private val outgoingKicks: KickTap?,
         private val incomingKicks: KickTap?,
+        private val allowSeeks: Boolean = true,
     ) {
         private var smoothed = 0.0
         private var samples = 0
@@ -693,7 +790,7 @@ class DualDeckTransportCoordinator @Inject constructor(
                 seekLatencyMs = (seekLatencyMs - smoothed / plan.tempoRatio).coerceIn(0.0, MAX_SEEK_LATENCY_MS)
             }
             val now = SystemClock.elapsedRealtime()
-            if (abs(smoothed) > SEEK_THRESHOLD_MS && seeks < MAX_SEEKS && progress < SEEK_WINDOW_PROGRESS) {
+            if (allowSeeks && abs(smoothed) > SEEK_THRESHOLD_MS && seeks < MAX_SEEKS && progress < SEEK_WINDOW_PROGRESS) {
                 seeks++
                 samples = 0
                 measuringSeek = true

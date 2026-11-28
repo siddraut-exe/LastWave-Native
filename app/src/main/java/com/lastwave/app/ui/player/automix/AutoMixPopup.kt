@@ -98,7 +98,7 @@ internal class AutoMixPopupState {
     fun shownTelemetry(live: DeckBlendTelemetry, trackKey: String): DeckBlendTelemetry {
         val completed = completedTelemetry
         return if (completed != null && completedTrack == trackKey &&
-            completed.engine == live.engine && live.phase != BlendPhase.BLENDING &&
+            live.phase != BlendPhase.BLENDING &&
             SystemClock.uptimeMillis() - completedAtMs < POST_ROLL_MS
         ) completed else live
     }
@@ -146,12 +146,12 @@ internal fun AutoMixPopupHost(
     player: MusicPlayer,
     tracks: List<PlayableTrack>,
 ) {
-    LaunchedEffect(telemetry.phase, telemetry.view, telemetry.engine, trackKey) {
+    LaunchedEffect(telemetry.phase, telemetry.view, trackKey) {
         if (telemetry.phase == BlendPhase.BLENDING) {
             ui.observedCompletion = null
             ui.clearCompleted()
         }
-        if (ui.completedTrack != null && (ui.completedTrack != trackKey || ui.completedTelemetry?.engine != telemetry.engine)) ui.clearCompleted()
+        if (ui.completedTrack != null && ui.completedTrack != trackKey) ui.clearCompleted()
         if (telemetry.phase == BlendPhase.MIX_COMPLETED && telemetry.view != null &&
             ui.observedCompletion != telemetry.view &&
             trackKey.endsWith("\u0000${telemetry.view.incoming.title}\u0000${telemetry.view.incoming.artist}")
@@ -188,7 +188,10 @@ internal fun AutoMixPopupHost(
     val sourceTracks = remember(shown.view) { tracks }
     val preview = if (isPlayerOpen && shown.view != null) {
         PreloadAutoMixArtwork(shown.view)
-        rememberAutoMixWaveforms(shown.view, player, sourceTracks)
+        if (shown.fusion) AutoMixWaveformPreview(shown.view,
+            if (shown.view.outgoing.bands.isEmpty()) WaveformPreviewStatus.UNAVAILABLE else WaveformPreviewStatus.READY,
+            if (shown.view.incoming.bands.isEmpty()) WaveformPreviewStatus.UNAVAILABLE else WaveformPreviewStatus.READY)
+        else rememberAutoMixWaveforms(shown.view, player, sourceTracks)
     } else null
     var lastShown by remember { mutableStateOf<DeckBlendTelemetry?>(null) }
     var lastPreview by remember { mutableStateOf<AutoMixWaveformPreview?>(null) }
@@ -280,7 +283,7 @@ internal fun AutoMixPopupHost(
                                 clipPath(mask) { this@drawWithContent.drawContent() }
                             }
                             .pointerInput(Unit) { detectTapGestures { } }
-                            .semantics { paneTitle = presented.mixName },
+                            .semantics { paneTitle = if (presented.fusion) "NeuralMix" else "AutoMix" },
                         shape = RoundedCornerShape(24.dp),
                         color = StudioSurface,
                     ) {
@@ -290,7 +293,7 @@ internal fun AutoMixPopupHost(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    presented.mixName.uppercase(),
+                                    if (presented.fusion) "NEURALMIX 2.0" else "AUTOMIX",
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.Black,
@@ -303,7 +306,7 @@ internal fun AutoMixPopupHost(
                                 IconButton(onClick = ui::dismiss) {
                                     Icon(
                                         Icons.Filled.Close,
-                                        contentDescription = "Close ${presented.mixName}",
+                                        contentDescription = if (presented.fusion) "Close NeuralMix" else "Close AutoMix",
                                         tint = StudioContent.copy(alpha = 0.7f),
                                         modifier = Modifier.size(20.dp),
                                     )
@@ -348,28 +351,20 @@ private fun AutoMixPopupContent(
             (if (completedAtMs > 0L) (nowMs - completedAtMs).coerceIn(0L, POST_ROLL_MS) else 0L).toDouble()
         else -> progress.positionMs.toDouble()
     }
-    val kind = if (view.neuralMode) view.techniqueName else when (view.style) {
+    val kind = if (telemetry.fusion && view.echoDelayUs != null) "Echo Out" else when (view.style) {
         TransitionStyle.HARMONIC_BEATMIX -> "Beat blend"
         TransitionStyle.SPECTRAL_SWEEP -> "Bass exchange"
         TransitionStyle.PERCEPTUAL_FADE -> "Smooth fade"
     }
     val seconds = ((view.cueOutMs - progress.positionMs) / 1_000L).coerceAtLeast(0L)
     val status = when (telemetry.phase) {
-        BlendPhase.BLENDING -> when {
-            view.neuralMode && telemetry.beatLockLost -> "Beat lock lost · $kind live"
-            view.neuralMode && view.style != TransitionStyle.HARMONIC_BEATMIX -> "Fallback live · $kind"
-            view.neuralMode && !telemetry.beatClockAligned -> "Aligning clocks · $kind"
-            else -> "Live \u2022 $kind"
-        }
-        BlendPhase.MIX_COMPLETED -> when {
-            view.neuralMode && telemetry.beatLockLost -> "Beat lock lost · $kind complete"
-            view.neuralMode && view.style != TransitionStyle.HARMONIC_BEATMIX -> "NeuralMix didn’t beat-mix · $kind complete"
-            view.neuralMode && !telemetry.beatClockAligned -> "Mix complete · beat lock unverified"
-            else -> "Mix complete"
-        }
-        else -> if (view.neuralMode && view.style != TransitionStyle.HARMONIC_BEATMIX)
-            "Fallback: $kind in ${seconds / 60}:${"%02d".format(seconds % 60)}"
-        else "$kind in ${seconds / 60}:${"%02d".format(seconds % 60)}"
+        BlendPhase.BLENDING -> "Live \u2022 $kind"
+        BlendPhase.MIX_COMPLETED -> "Mix complete"
+        else -> "$kind in ${seconds / 60}:${"%02d".format(seconds % 60)}"
+    }
+    if (telemetry.fusion) {
+        FusionStudio(telemetry, preview, head, status, modifier)
+        return
     }
     AutoMixDeckView(
         view = view,

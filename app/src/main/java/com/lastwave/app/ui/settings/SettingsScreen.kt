@@ -402,7 +402,6 @@ fun SettingsScreen(
     val avatarUrl by viewModel.avatarUrl.collectAsStateWithLifecycle()
     val theme by viewModel.theme.collectAsStateWithLifecycle()
     val misc by viewModel.misc.collectAsStateWithLifecycle()
-    val mixingConflict by viewModel.mixingConflict.collectAsStateWithLifecycle()
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val downloadCount by viewModel.downloadCount.collectAsStateWithLifecycle()
     val downloadTotalBytes by viewModel.downloadTotalBytes.collectAsStateWithLifecycle()
@@ -453,8 +452,6 @@ fun SettingsScreen(
     var showDownloadQualityDialog by remember { mutableStateOf(false) }
     var showHiResStartDialog by remember { mutableStateOf(false) }
     var showEqSheet by remember { mutableStateOf(false) }
-    var showNeuralSheet by remember { mutableStateOf(false) }
-    val hfSettings by viewModel.autoMixSettings.collectAsStateWithLifecycle()
     var showAutoEq by remember { mutableStateOf(false) }
     var showSeekbarStyleDialog by remember { mutableStateOf(false) }
     var showLyricsProviderDialog by remember { mutableStateOf(false) }
@@ -893,6 +890,7 @@ fun SettingsScreen(
                                 isHighlighted = (highlightedSettingId == "audio.bit_perfect"),
                             )
                         }
+                        val hfSettings by viewModel.autoMixSettings.collectAsStateWithLifecycle()
                         add { position ->
                             SettingsToggleCard(
                                 icon = QualityGlyphs.AutoMix,
@@ -913,6 +911,21 @@ fun SettingsScreen(
                                 position = position,
                             )
                         }
+                        add { position ->
+                            SettingsToggleCard(
+                                icon = QualityGlyphs.AutoMix,
+                                iconContainer = MaterialTheme.colorScheme.primaryContainer,
+                                iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                title = "NeuralMix 2.0 (preview)",
+                                subtitle = if (misc.isBitPerfectEnabled) "Unavailable in Bit-Perfect mode"
+                                    else "Adaptive two-track transitions and swipeable Studio; rhythm layer not enabled",
+                                checked = hfSettings.fusionEnabled,
+                                onCheckedChange = viewModel::setFusionEnabled,
+                                enabled = !misc.isBitPerfectEnabled,
+                                position = position,
+                                isHighlighted = highlightedSettingId == "audio.neuralmix",
+                            )
+                        }
                         if (hfSettings.autoMixEnabled) {
                             add { position ->
                                 AutoMixControlsCard(
@@ -920,39 +933,6 @@ fun SettingsScreen(
                                     onDurationModeChange = viewModel::setAutoMixDurationMode,
                                     onSecondsChange = viewModel::setAutoMixTargetSeconds,
                                     onSpectralSweepsChange = viewModel::setAutoMixSpectralSweeps,
-                                    position = position,
-                                )
-                            }
-                        }
-                        add { position ->
-                            SettingsToggleCard(
-                                icon = QualityGlyphs.AutoMix,
-                                iconContainer = MaterialTheme.colorScheme.primaryContainer,
-                                iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                title = "NeuralMix",
-                                subtitle = when {
-                                    misc.isBitPerfectEnabled -> "Unavailable while Bit-Perfect is enabled"
-                                    hfSettings.neuralMixEnabled -> "Selected • Tempo-driven cinematic transitions"
-                                    else -> "Adaptive mixing • Experimental"
-                                },
-                                checked = hfSettings.neuralMixEnabled && !misc.isBitPerfectEnabled,
-                                onCheckedChange = { enabled ->
-                                    viewModel.setNeuralMixEnabled(enabled)
-                                    showNeuralSheet = enabled && !misc.isBitPerfectEnabled
-                                },
-                                position = position,
-                                isHighlighted = highlightedSettingId == "audio.neuralmix",
-                            )
-                        }
-                        if (hfSettings.neuralMixEnabled && !misc.isBitPerfectEnabled) {
-                            add { position ->
-                                SettingsActionCard(
-                                    icon = QualityGlyphs.AutoMix,
-                                    iconContainer = MaterialTheme.colorScheme.primaryContainer,
-                                    iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    title = "NeuralMix settings",
-                                    subtitle = "Mixing style, blend length and audio refinement",
-                                    onClick = { showNeuralSheet = true },
                                     position = position,
                                 )
                             }
@@ -2440,15 +2420,6 @@ fun SettingsScreen(
         ColorWheelSheet(onDismiss = viewModel::dismissColorWheel, onApply = viewModel::applyCustomColor)
     }
 
-    mixingConflict?.let { message ->
-        AlertDialog(
-            onDismissRequest = viewModel::dismissMixingConflict,
-            title = { Text("Audio mode conflict") },
-            text = { Text(message) },
-            confirmButton = { TextButton(onClick = viewModel::dismissMixingConflict) { Text("Understood") } },
-        )
-    }
-
     // -- Clear-all-data confirm --
     if (state.showClearAllConfirm) {
         AlertDialog(
@@ -2754,41 +2725,6 @@ fun SettingsScreen(
             viewModel = jamViewModel,
             onDismiss = { showJamSheet = false },
         )
-    }
-
-    // Match the Equalizer's native sheet navigation rather than cycling a hidden value.
-    if (showNeuralSheet && hfSettings.neuralMixEnabled && !misc.isBitPerfectEnabled && mixingConflict == null) {
-        ModalBottomSheet(
-            onDismissRequest = { showNeuralSheet = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        ) {
-            Column(
-                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 32.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                Text("NeuralMix", style = MaterialTheme.typography.headlineSmall)
-                NeuralMixSheetToggle("Intelligent Queue", "Choose the closest BPM from the next 10 songs. Other tracks keep their order.", hfSettings.intelligentDjEnabled, viewModel::setIntelligentDjEnabled)
-                Text("Mixing style", style = MaterialTheme.typography.titleMedium)
-                com.lastwave.app.playback.automix.api.NeuralTransitionStyle.entries.forEach { style ->
-                    Row(Modifier.fillMaxWidth().clickable { viewModel.setNeuralStyle(style) }, verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(selected = hfSettings.neuralStyle == style, onClick = { viewModel.setNeuralStyle(style) })
-                        Text(style.label, style = MaterialTheme.typography.bodyLarge)
-                    }
-                }
-                Text("Blend length", style = MaterialTheme.typography.titleMedium)
-                listOf(8 to "Short", 16 to "Balanced", 32 to "Long", 64 to "Extended").forEach { (beats, name) ->
-                    Row(Modifier.fillMaxWidth().clickable { viewModel.setNeuralBlendBeats(beats) }, verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(selected = hfSettings.neuralBlendBeats == beats, onClick = { viewModel.setNeuralBlendBeats(beats) })
-                        Text("$name · $beats beats", style = MaterialTheme.typography.bodyLarge)
-                    }
-                }
-                Text("Longer blends are shortened when tempo, beat timing or available audio require it.", style = MaterialTheme.typography.bodySmall)
-                NeuralMixSheetToggle("Dynamic bass exchange", "Transfer the low end smoothly between decks.", hfSettings.neuralBass, viewModel::setNeuralBass)
-                NeuralMixSheetToggle("Smooth tempo restoration", "Gradually return to the incoming track's original tempo.", hfSettings.neuralSmoothRestore, viewModel::setNeuralSmoothRestore)
-                TextButton(onClick = { viewModel.resetNeuralTempoSettings() }) { Text("Reset to recommended settings") }
-                Text("40-second outro · 30-second intros · next 10 songs. Beat synchronization and pitch preservation are automatic when feasible.", style = MaterialTheme.typography.bodySmall)
-            }
-        }
     }
 
     // -- Experimental 15-band equalizer --
@@ -3474,16 +3410,5 @@ fun SettingsScreen(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun NeuralMixSheetToggle(title: String, description: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.titleMedium)
-            Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        Switch(checked = checked, onCheckedChange = onChange)
     }
 }

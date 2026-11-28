@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - neuralmix-development
+      - neuralmix-fusion-v2
   workflow_dispatch:
 
 permissions:

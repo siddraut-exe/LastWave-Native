@@ -38,9 +38,6 @@ import com.lastwave.app.util.FileExportHelper
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.FlowPreview
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
@@ -618,26 +615,16 @@ class SettingsViewModel @Inject constructor(
             }
         }
     }
-    private val mixingModeLock = Mutex()
-    private val _mixingConflict = MutableStateFlow<String?>(null)
-    val mixingConflict = _mixingConflict.asStateFlow()
-    fun dismissMixingConflict() { _mixingConflict.value = null }
-
     fun setBitPerfectEnabled(enabled: Boolean) {
         launchSettingsAction("update Bit-Perfect mode") {
-            mixingModeLock.withLock {
-            if (enabled && autoMixPreferences.settings.first().neuralMixEnabled) {
-                autoMixPreferences.setNeuralMixEnabled(false)
-                _mixingConflict.value = "NeuralMix has been disabled to preserve Bit-Perfect playback."
-            }
             applyNativeAudio { it.setBitPerfect(enabled) }
             settingsPreferences.setBitPerfectEnabled(enabled)
+            if (enabled) autoMixPreferences.setFusionEnabled(false)
             com.lastwave.app.playback.usb.UsbExclusivePrefs.setEnabled(context, enabled)
             if (enabled) {
                 // When Bit-Perfect is turned on, automatically turn off Studio Master Clarity
                 settingsPreferences.setStudioMasterClarity(false)
                 applyNativeAudio { it.setStudioMasterClarity(false) }
-            }
             }
         }
     }
@@ -718,6 +705,7 @@ class SettingsViewModel @Inject constructor(
         if (enabled) {
             applyNativeAudio { it.setBitPerfect(true) }
             settingsPreferences.setBitPerfectEnabled(true)
+            autoMixPreferences.setFusionEnabled(false)
             settingsPreferences.setStudioMasterClarity(false)
             applyNativeAudio { it.setStudioMasterClarity(false) }
             _uiState.update { it.copy(toastMessage = appContext.getString(com.lastwave.app.R.string.toast_usb_on)) }
@@ -750,6 +738,7 @@ class SettingsViewModel @Inject constructor(
             // Same contract as USB exclusive: Bit-Perfect is what turns the DSP off.
             applyNativeAudio { it.setBitPerfect(true) }
             settingsPreferences.setBitPerfectEnabled(true)
+            autoMixPreferences.setFusionEnabled(false)
             settingsPreferences.setStudioMasterClarity(false)
             applyNativeAudio { it.setStudioMasterClarity(false) }
             _uiState.update {
@@ -814,46 +803,14 @@ class SettingsViewModel @Inject constructor(
         )
 
     fun setAutoMixEnabled(enabled: Boolean) = launchSettingsAction("update automix enabled") {
-        mixingModeLock.withLock {
-            if (enabled && autoMixPreferences.settings.first().neuralMixEnabled) {
-                _mixingConflict.value = "AutoMix and NeuralMix cannot operate simultaneously. NeuralMix remains selected."
-            } else {
-                autoMixPreferences.setAutoMixEnabled(enabled)
-                if (enabled) settingsPreferences.setCrossfadeEnabled(false)
-            }
-        }
+        autoMixPreferences.setAutoMixEnabled(enabled)
+        if (enabled) settingsPreferences.setCrossfadeEnabled(false)
     }
 
-    fun setNeuralMixEnabled(enabled: Boolean) = launchSettingsAction("update NeuralMix") {
-        mixingModeLock.withLock {
-            val misc = settingsPreferences.settings.first()
-            val mix = autoMixPreferences.settings.first()
-            if (enabled && misc.isBitPerfectEnabled) {
-                _mixingConflict.value = "Disable Bit-Perfect before enabling NeuralMix."
-            } else {
-                if (enabled) settingsPreferences.setCrossfadeEnabled(false)
-                autoMixPreferences.setNeuralMixEnabled(enabled)
-                if (enabled && (mix.autoMixEnabled || misc.crossfadeEnabled)) {
-                    _mixingConflict.value = "AutoMix and Crossfade cannot operate with NeuralMix. Conflicting modes have been disabled."
-                }
-            }
-        }
-    }
-
-    fun setNeuralStyle(value: com.lastwave.app.playback.automix.api.NeuralTransitionStyle) = launchSettingsAction("update NeuralMix style") { autoMixPreferences.setNeuralStyle(value) }
-    fun setNeuralBlendBeats(value: Int) = launchSettingsAction("update NeuralMix blend length") { autoMixPreferences.setNeuralBlendBeats(value) }
-    fun setNeuralSmoothRestore(value: Boolean) = launchSettingsAction("update NeuralMix restoration") { autoMixPreferences.setNeuralSmoothRestore(value) }
-    fun resetNeuralTempoSettings() = launchSettingsAction("reset NeuralMix") { autoMixPreferences.resetNeuralTempoSettings() }
-    fun setNeuralAllQueues(enabled: Boolean) = launchSettingsAction("update NeuralMix queue scope") { autoMixPreferences.setNeuralAllQueues(enabled) }
-    fun setNeuralPriorityTracks(value: Int) = launchSettingsAction("update NeuralMix priority size") { autoMixPreferences.setNeuralPriorityTracks(value) }
-    fun setNeuralBass(enabled: Boolean) = launchSettingsAction("update NeuralMix bass") { autoMixPreferences.setNeuralBass(enabled) }
-    fun setNeuralVocals(enabled: Boolean) = launchSettingsAction("update NeuralMix vocals") { autoMixPreferences.setNeuralVocals(enabled) }
-    fun setNeuralQuality(value: com.lastwave.app.playback.automix.api.ThermalProfile) = launchSettingsAction("update NeuralMix quality") {
-        autoMixPreferences.setNeuralQuality(value)
-    }
-
-    fun setIntelligentDjEnabled(enabled: Boolean) = launchSettingsAction("update Intelligent DJ") {
-        autoMixPreferences.setIntelligentDjEnabled(enabled)
+    fun setFusionEnabled(enabled: Boolean) = launchSettingsAction("update NeuralMix") {
+        if (enabled && misc.value.isBitPerfectEnabled) return@launchSettingsAction
+        if (enabled) settingsPreferences.setCrossfadeEnabled(false)
+        autoMixPreferences.setFusionEnabled(enabled)
     }
 
     fun setAutoMixDurationMode(mode: com.lastwave.app.playback.automix.api.TransitionDurationMode) =
@@ -880,14 +837,8 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun setCrossfadeEnabled(enabled: Boolean) = launchSettingsAction("update crossfade") {
-        mixingModeLock.withLock {
-            if (enabled && autoMixPreferences.settings.first().neuralMixEnabled) {
-                _mixingConflict.value = "Crossfade cannot operate with NeuralMix."
-            } else {
-                settingsPreferences.setCrossfadeEnabled(enabled)
-                if (enabled) autoMixPreferences.setAutoMixEnabled(false)
-            }
-        }
+        settingsPreferences.setCrossfadeEnabled(enabled)
+        if (enabled) autoMixPreferences.disableTransitions()
     }
     fun setCrossfadeSeconds(seconds: Int) = launchSettingsAction("update crossfade duration") {
         settingsPreferences.setCrossfadeSeconds(seconds.coerceIn(1, 12))

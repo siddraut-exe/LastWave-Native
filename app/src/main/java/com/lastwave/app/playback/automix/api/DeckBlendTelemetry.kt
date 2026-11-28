@@ -2,10 +2,9 @@ package com.lastwave.app.playback.automix.api
 
 import androidx.compose.runtime.Immutable
 
-/** Effective mixing mode, independent of whether an acoustic plan exists yet. */
-enum class MixEngine { NONE, AUTOMIX, NEURALMIX }
-
-/** Phase of the dual-deck transition lifecycle. */
+/**
+ * Phase of the dual-deck transition lifecycle.
+ */
 enum class BlendPhase {
     IDLE,
     PRE_ANALYZING,
@@ -28,8 +27,8 @@ enum class TransitionStyle {
 enum class MixShape {
     /** Constant-power crossfade. */
     EQUAL_POWER,
+    /** Fusion smoothstep equal-power fade, with bounded summed gain. */
     CINEMATIC,
-    SILK_FADE,
     /**
      * DJ blend around a mid-point bass swap: the incoming deck rises (bass
      * cut) while the outgoing one holds, then the outgoing (bass cut) falls
@@ -39,10 +38,6 @@ enum class MixShape {
     BASS_SWAP,
     /** The outgoing song keeps its level and ends on its own (cold endings). */
     HOLD_OUTGOING,
-    /** Real filter automation on processed decks. */
-    FILTER_FADE,
-    /** Real bounded PCM delay on the outgoing processed deck. */
-    ECHO_OUT,
 }
 
 /** One deck as the mix view draws it. */
@@ -77,20 +72,8 @@ data class MixView(
     val bars: Int?,
     val style: TransitionStyle,
     val keyPair: String?,
-    val neuralMode: Boolean = false,
-    val neuralScore: Double? = null,
-    val neuralCoverage: Double? = null,
-    val neuralComponents: Map<String, Double> = emptyMap(),
-    val neuralReason: String? = null,
+    val echoDelayUs: Long? = null,
 ) {
-    val techniqueName: String get() = when (shape) {
-        MixShape.CINEMATIC -> "Cinematic Blend"
-        MixShape.SILK_FADE -> "Silk Fade"
-        MixShape.BASS_SWAP -> if (style == TransitionStyle.HARMONIC_BEATMIX) "Bass Swap" else "Bass fade"
-        MixShape.FILTER_FADE -> "Filter Fade"
-        MixShape.ECHO_OUT -> "Echo Out"
-        else -> if (style == TransitionStyle.HARMONIC_BEATMIX) "Phrase Fade" else "Smooth fade"
-    }
     fun incomingToOutgoing(incomingMs: Double): Double = cueOutMs + (incomingMs - cueInMs) / tempoRatio
 }
 
@@ -119,26 +102,12 @@ data class DeckBlendTelemetry(
     val isVocalProtected: Boolean = true,
     /** Null when either song lacks analysis; the UI then keeps the artwork. */
     val view: MixView? = null,
-    val engine: MixEngine = MixEngine.NONE,
-    val noMixReason: String? = null,
-    /** True after a natural track advance with no overlap; never mark it MIX_COMPLETED. */
-    val noMixCompleted: Boolean = false,
-    /** Clock agreement is measured independently of the planned beat-lock style. */
-    val beatClockAligned: Boolean = false,
-    val beatLockLost: Boolean = false,
+    val fusion: Boolean = false,
+    val outgoingGain: Float? = null,
+    val incomingGain: Float? = null,
+    val beatSyncLost: Boolean = false,
+    val effectsAvailable: Boolean = false,
 ) {
-    val isNeuralMix: Boolean get() = engine == MixEngine.NEURALMIX || view?.neuralMode == true
-    val mixName: String get() = if (isNeuralMix) "NeuralMix" else "AutoMix"
-
-    val mixStatusLabel: String get() = when {
-        isNeuralMix && noMixReason != null -> "NeuralMix didn’t mix"
-        isNeuralMix && beatLockLost -> "NeuralMix · Beat lock lost"
-        isNeuralMix && phase == BlendPhase.MIX_COMPLETED && activeTransitionStyle == TransitionStyle.HARMONIC_BEATMIX && !beatClockAligned -> "NeuralMix · Beat lock unverified"
-        isNeuralMix && phase == BlendPhase.MIX_COMPLETED && activeTransitionStyle != TransitionStyle.HARMONIC_BEATMIX -> "NeuralMix · Not beat-mixed"
-        isNeuralMix && (phase == BlendPhase.ARMED || phase == BlendPhase.BLENDING) && activeTransitionStyle != TransitionStyle.HARMONIC_BEATMIX -> "NeuralMix · Fade"
-        else -> mixName
-    }
-
     val isBlendingActive: Boolean
         get() = phase == BlendPhase.BLENDING
 

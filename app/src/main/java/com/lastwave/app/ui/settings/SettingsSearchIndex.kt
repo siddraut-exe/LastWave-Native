@@ -209,9 +209,12 @@ object SettingsSearchIndex {
             add(
                 SettingsEntry(
                     id = "audio.neuralmix",
-                    title = "NeuralMix",
-                    subtitle = "Adaptive mixing development preview",
-                    keywords = listOf("neuralmix", "adaptive", "dj", "transition"),
+                    title = "NeuralMix 2.0",
+                    subtitle = "Adaptive two-track transitions and swipeable Studio",
+                    keywords = listOf(
+                        "autodj", "automix", "camelot", "beat match", "dj blend",
+                        "transition", "crossfade", "phrase loop"
+                    ),
                     icon = Icons.Filled.Bolt,
                     iconContainer = { MaterialTheme.colorScheme.primaryContainer },
                     iconTint = { MaterialTheme.colorScheme.onPrimaryContainer },

@@ -49,9 +49,7 @@ data class MixPlan(
     val outGrid: BeatGrid? = null,
     val inGrid: BeatGrid? = null,
     val bars: Int? = null,
-    val neuralScore: com.lastwave.app.playback.automix.neuralmix.CompatibilityScore? = null,
-    val neuralMode: Boolean = false,
-    val neuralReason: String? = null,
+    val echoDelayUs: Long? = null,
 ) : MixDecision {
     val endOutMs: Long get() = cueOutMs + overlapMs
 
@@ -70,8 +68,6 @@ data class PlanInput(
     val settings: AutoMixSettings,
     val userSpeed: Float,
     val userPitch: Float,
-    /** NeuralMix may need to choose a later cue after a seek or late analysis. */
-    val earliestOutCueMs: Long = 0L,
 )
 
 /**
@@ -100,18 +96,13 @@ object TransitionPlanner {
             return MixBypass("short track")
         }
         if (isAlbumSequence(input.outgoing, input.incoming)) return MixBypass("album sequence plays gapless")
-        if (input.settings.neuralMixEnabled && input.outgoingSignature?.let {
-                abs(it.durationMs - input.outgoingDurationMs) > 2_000L
-            } == true) return MixBypass("Outgoing decoded duration differs from acoustic analysis")
-        if (input.settings.neuralMixEnabled) return TempoTransitionPlanner.plan(input)
         val outro = input.outgoingSignature?.outro
         val intro = input.incomingSignature?.intro
         val outEnd = outro?.audibleEndMs
             ?.coerceIn(input.outgoingDurationMs - MAX_OUTRO_TRIM_MS, input.outgoingDurationMs)
             ?: input.outgoingDurationMs
         val inStart = intro?.audibleStartMs?.coerceIn(0L, MAX_INTRO_TRIM_MS) ?: 0L
-        return beatmix(input, outro, intro, outEnd, inStart, 16) { }
-            ?: fade(input, outro, intro, outEnd, inStart)
+        return beatmix(input, outro, intro, outEnd, inStart) ?: fade(input, outro, intro, outEnd, inStart)
     }
 
     /** The next track of the same album: the artist sequenced that join, keep it. */
@@ -128,19 +119,12 @@ object TransitionPlanner {
         intro: WindowAnalysis?,
         outEnd: Long,
         inStart: Long,
-        maxBars: Int,
-        rejected: (String) -> Unit,
     ): MixPlan? {
-        fun reject(reason: String): MixPlan? { rejected(reason); return null }
         // Tempo matching changes the speed; never fight a user-chosen speed or pitch.
-        if (input.userSpeed != 1f || input.userPitch != 1f) return reject("Custom speed or pitch active")
-        if (outro == null) return reject("Outgoing outro analysis unavailable")
-        if (intro == null) return reject("Incoming intro analysis unavailable")
-        val outGrid = outro.grid?.takeIf { it.confidence >= MIN_BEAT_CONFIDENCE && it.bpm.isFinite() && it.bpm > 0 && it.downbeatMs.isFinite() }
-            ?: return reject("Outgoing beat confidence ${"%.2f".format(outro.grid?.confidence ?: 0f)}; required 0.60")
-        val inGrid = intro.grid?.takeIf { it.confidence >= MIN_BEAT_CONFIDENCE && it.bpm.isFinite() && it.bpm > 0 && it.downbeatMs.isFinite() }
-            ?: return reject("Incoming beat confidence ${"%.2f".format(intro.grid?.confidence ?: 0f)}; required 0.60")
-        val ratio = tempoRatio(outGrid, inGrid) ?: return reject("Tempo ratio exceeds supported stretch")
+        if (input.userSpeed != 1f || input.userPitch != 1f || outro == null || intro == null) return null
+        val outGrid = outro.grid?.takeIf { it.confidence >= MIN_BEAT_CONFIDENCE } ?: return null
+        val inGrid = intro.grid?.takeIf { it.confidence >= MIN_BEAT_CONFIDENCE } ?: return null
+        val ratio = tempoRatio(outGrid, inGrid) ?: return null
         val keys = keyPair(outro, intro)
         val clash = keys?.let {
             AutoMixCamelotClassifier.evaluateCompatibility(it.first, it.second).tier == HarmonicCompatibilityTier.DISSONANT
@@ -153,11 +137,9 @@ object TransitionPlanner {
         val swapEnabled = input.settings.spectralFilterSweepsEnabled
         val shape = if (swapEnabled) MixShape.BASS_SWAP else MixShape.EQUAL_POWER
         // Clashing keys get the shortest phrase so the two harmonies barely meet.
-        val lengths = listOf(16, 8, 4)
-        val safeOutEnd = outEnd
-        val candidates = lengths.filter { it <= minOf(maxBars, if (clash) 4 else preferred) }.flatMap { bars ->
+        val best = listOf(16, 8, 4).filter { it <= if (clash) 4 else preferred }.flatMap { bars ->
             val overlap = bars * barMs
-            val latest = outGrid.downbeatAtOrBefore(safeOutEnd - overlap)
+            val latest = outGrid.downbeatAtOrBefore(outEnd - overlap)
             val cueOuts = (0..MAX_PHRASE_SEARCH_BARS).map { latest - it * barMs }
                 .filter { it >= outro.startMs && it >= input.outgoingDurationMs * 0.5 }
             cueIns(inGrid, intro, inStart, overlap * ratio).flatMap { cueIn ->
@@ -167,13 +149,11 @@ object TransitionPlanner {
             }
         }.map { candidate ->
             candidate to score(candidate, preferred, ratio, shape, outro, intro, input)
-        }
-        if (candidates.isEmpty()) return reject("No valid audible beat-aligned cue window")
-        val best = candidates.maxByOrNull { it.second.total }
+        }.maxByOrNull { it.second.total }
             ?.takeIf { it.second.clashMs <= MAX_BEATMIX_CLASH_MS }
-        val (chosen, verdict) = best ?: return reject("Vocal overlap exceeds protection limit")
-        // Never schedule a bass handoff between beats for a one-bar blend.
-        val swapAt = if (swapEnabled) (chosen.cueOut + chosen.bars * 2 * outGrid.beatMs).roundToLong() else null
+            ?: return null
+        val (chosen, verdict) = best
+        val swapAt = if (swapEnabled) (chosen.cueOut + chosen.bars / 2 * barMs).roundToLong() else null
         return MixPlan(
             cueOutMs = chosen.cueOut.roundToLong(),
             cueInMs = chosen.cueIn.roundToLong(),
@@ -237,14 +217,13 @@ object TransitionPlanner {
             input.outgoingSignature, input.incomingSignature,
             candidate.cueOut, candidate.cueIn, candidate.overlap, ratio, shape,
         )
-        val protect = true
         val total = sectionAtStart.coerceAtMost(PHRASE_SCORE_CAP) +
             dropAtEnd.coerceAtMost(PHRASE_SCORE_CAP) -
             candidate.barsBack * LOST_BAR_COST -
             (preferredBars / candidate.bars - 1) * SHORTER_PHRASE_COST -
-            (if (protect) vocals.clashMs / 1000.0 * CLASH_COST_PER_SECOND else 0.0) -
-            (if (protect && vocals.cutsLine) CUT_LINE_COST else 0.0) -
-            (if (protect && vocals.hidesEntry) HIDDEN_ENTRY_COST else 0.0) -
+            vocals.clashMs / 1000.0 * CLASH_COST_PER_SECOND -
+            (if (vocals.cutsLine) CUT_LINE_COST else 0.0) -
+            (if (vocals.hidesEntry) HIDDEN_ENTRY_COST else 0.0) -
             (candidate.cueIn - intro.startMs).coerceAtLeast(0.0) / bar * SKIPPED_INTRO_BAR_COST
         return Verdict(total, vocals.clashMs, vocals.cutsLine, vocals.known)
     }
@@ -276,23 +255,22 @@ object TransitionPlanner {
         val inSig = input.incomingSignature
         // Wait for the singer: a line still running while the old song turns
         // down is cut mid-word, so the fade starts when that line ends.
-        val protect = true
         val lineEnd = outSig?.vocals
             ?.filter { it.startMs < cueOut + overlap * 3 / 4 && it.endMs > cueOut }
             ?.maxOfOrNull { it.endMs }
-        if (protect && lineEnd != null && shape != MixShape.HOLD_OUTGOING) {
-            cueOut = minOf(lineEnd, outEnd - MIN_VOCAL_FADE_MS).coerceAtLeast(0L)
+        if (lineEnd != null && shape != MixShape.HOLD_OUTGOING) {
+            cueOut = minOf(lineEnd, outEnd - MIN_VOCAL_FADE_MS)
             overlap = outEnd - cueOut
         }
         // A new vocal should not start while the next song is still faint under the old one.
         val firstLine = inSig?.vocals?.firstOrNull { it.endMs > inStart }?.startMs
-        if (protect && firstLine != null && firstLine < inStart + overlap / 2) {
+        if (firstLine != null && firstLine < inStart + overlap / 2) {
             overlap = maxOf(MIN_VOCAL_FADE_MS, (firstLine - inStart) * 2).coerceAtMost(outEnd - cueOut)
             cueOut = outEnd - overlap
         }
         val outVocals = outSig?.hasVocalsBetween(cueOut, outEnd)
         val inVocals = inSig?.hasVocalsBetween(inStart, inStart + overlap)
-        if (protect && outVocals == true && inVocals == true && overlap > VOCAL_CLASH_MS) {
+        if (outVocals == true && inVocals == true && overlap > VOCAL_CLASH_MS) {
             overlap = VOCAL_CLASH_MS
             cueOut = outEnd - overlap
         }
@@ -301,20 +279,18 @@ object TransitionPlanner {
             else -> overlap >= 6_000L
         }
         if (swap && shape == MixShape.EQUAL_POWER) shape = MixShape.BASS_SWAP
-        val doSwap = swap
         return MixPlan(
             cueOutMs = cueOut,
             cueInMs = inStart,
             overlapMs = overlap,
             shape = shape,
-            style = if (doSwap) TransitionStyle.SPECTRAL_SWEEP else TransitionStyle.PERCEPTUAL_FADE,
+            style = if (swap) TransitionStyle.SPECTRAL_SWEEP else TransitionStyle.PERCEPTUAL_FADE,
             bassSwapAtMs = when {
-                !doSwap || shape == MixShape.FILTER_FADE -> null
+                !swap -> null
                 shape == MixShape.BASS_SWAP -> cueOut + overlap / 2
                 else -> cueOut + overlap
             },
             bassSwapRampMs = if (shape == MixShape.BASS_SWAP) 1_500L else 250L,
-            bpm = if (shape == MixShape.ECHO_OUT) outro?.grid?.bpm else null,
             keyPair = keyPair(outro, intro)?.let { "${it.first} → ${it.second}" },
             vocalSafe = !(outVocals == true && inVocals == true) && outVocals != null && inVocals != null,
         )

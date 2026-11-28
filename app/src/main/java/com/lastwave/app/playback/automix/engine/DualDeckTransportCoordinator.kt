@@ -7,14 +7,12 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import com.lastwave.app.playback.PlayableTrack
-import com.lastwave.app.playback.toPlayableTrack
 import com.lastwave.app.playback.automix.analysis.AcousticSignatureExtractor
 import com.lastwave.app.playback.automix.analysis.AcousticSignature
 import com.lastwave.app.playback.automix.analysis.AnalysisInput
 import com.lastwave.app.playback.automix.analysis.WindowAnalysis
 import com.lastwave.app.playback.automix.api.AutoMixPreferences
 import com.lastwave.app.playback.automix.api.AutoMixSettings
-import com.lastwave.app.playback.automix.api.MixEngine
 import com.lastwave.app.playback.automix.api.MixShape
 import com.lastwave.app.playback.automix.api.BlendPhase
 import com.lastwave.app.playback.automix.api.DeckBlendTelemetry
@@ -32,7 +30,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.PI
@@ -64,7 +61,6 @@ class DualDeckTransportCoordinator @Inject constructor(
         val nextItem: MediaItem?,
         val positionMs: Long,
         val durationMs: Long,
-        val neuralSelectionPending: Boolean = false,
     )
 
     private class Session(
@@ -75,7 +71,10 @@ class DualDeckTransportCoordinator @Inject constructor(
         val outgoingTaps: DeckTaps?,
         val incomingTaps: DeckTaps?,
         val startedAtMs: Long,
+        val fusion: Boolean,
     ) {
+        var pausedAtMs = 0L
+        var pausedTotalMs = 0L
         var handedOver = false
         var job: Job? = null
     }
@@ -85,20 +84,12 @@ class DualDeckTransportCoordinator @Inject constructor(
     val telemetry: StateFlow<DeckBlendTelemetry> = _telemetry.asStateFlow()
 
     private var settings = AutoMixSettings()
-    val isEnabled: Boolean get() = settings.autoMixEnabled || (settings.neuralMixEnabled && !bitPerfectRequested)
-    private var bitPerfectRequested = false
+    val isEnabled: Boolean get() = settings.transitionsEnabled
+    val isFusionEnabled: Boolean get() = settings.fusionEnabled
+    private var requestedBitPerfect = false
     private var hardwareBypass = false
     private var jamActive = false
     private var transportPaused = false
-
-    private fun selectedEngine(): MixEngine = when {
-        !isEnabled || hardwareBypass || jamActive -> MixEngine.NONE
-        settings.neuralMixEnabled && !bitPerfectRequested -> MixEngine.NEURALMIX
-        else -> MixEngine.AUTOMIX
-    }
-
-    private fun idleTelemetry() = DeckBlendTelemetry.IDLE.copy(engine = selectedEngine())
-    fun neuralMixSelected(): Boolean = selectedEngine() == MixEngine.NEURALMIX
     var baseVolume = 1f
         private set
 
@@ -136,74 +127,11 @@ class DualDeckTransportCoordinator @Inject constructor(
         scope.launch {
             preferences.settings.collect { latest ->
                 val changed = latest != settings
-                val modeChanged = latest.neuralMixEnabled != settings.neuralMixEnabled
+                val modeChanged = latest.fusionEnabled != settings.fusionEnabled
                 settings = latest
-                if (modeChanged) analyzer.cancelNeuralWork()
-                if (!isEnabled || modeChanged) {
-                    endTransition()
-                    _telemetry.value = idleTelemetry()
-                } else if (changed && session == null) resetPlan()
+                if (!latest.transitionsEnabled || modeChanged) endTransition()
+                else if (changed && session == null) resetPlan()
             }
-        }
-    }
-
-    /** Snapshot before MusicPlayer clears the previous plan on a natural advance. */
-    fun unmixedAdvanceReason(): String? {
-        if (selectedEngine() != MixEngine.NEURALMIX || session != null || swapping) return null
-        return when (val plan = decision) {
-            is MixBypass -> plan.reason
-            is MixPlan -> "Planned transition did not start before the track ended"
-            null -> "No transition plan was ready"
-        }
-    }
-
-    fun reportUnmixedAdvance(reason: String) {
-        if (selectedEngine() != MixEngine.NEURALMIX || session != null) return
-        val result = idleTelemetry().copy(noMixReason = reason, noMixCompleted = true)
-        _telemetry.value = result
-        Log.i(TAG, "NeuralMix did not mix: $reason")
-        scope.launch {
-            delay(4_000L)
-            if (_telemetry.value === result) _telemetry.value = idleTelemetry()
-        }
-    }
-
-    fun intelligentDjRequested(): Boolean = settings.neuralMixEnabled && settings.intelligentDjEnabled
-
-    fun intelligentDjActive(): Boolean = settings.neuralMixEnabled && settings.intelligentDjEnabled && !bitPerfectRequested && !hardwareBypass && !jamActive
-
-    fun cancelDjAnalysis() = analyzer.cancelNeuralWork()
-    fun cancelUnusedDjAnalysis(outKey: String, inKey: String?) = analyzer.cancelUnusedTempoWork(outKey, inKey)
-
-    fun resetNeuralTimingForSeek() {
-        if (neuralMixSelected() && session == null) resetPlan()
-    }
-
-    fun djAllQueues(): Boolean = true
-    fun djPriorityLimit(): Int = if (intelligentDjActive()) 1 else 0
-
-    fun requestDjAnalysis(track: PlayableTrack, item: MediaItem, input: AnalysisInput, introOnly: Boolean = false): String? {
-        if (!intelligentDjActive()) return null
-        val key = neuralAnalysisKey(item)
-        if (introOnly) analyzer.requestIntro(key, track, input) else analyzer.requestOutro(key, track, input)
-        return key
-    }
-    fun djAnalysisSettled(key: String, introOnly: Boolean = false): Boolean =
-        if (introOnly) analyzer.isIntroSettled(key) else analyzer.isOutroSettled(key)
-    fun djBpm(item: MediaItem, intro: Boolean): Float? {
-        val key = neuralAnalysisKey(item)
-        val edge = if (intro) analyzer.neuralIncomingSignature(key)?.intro else analyzer.neuralOutgoingSignature(key)?.outro
-        return com.lastwave.app.playback.automix.neuralmix.TempoSelection.measuredBpm(edge?.grid)
-    }
-
-    suspend fun djPreviewPlan(outgoing: MediaItem, incoming: MediaItem, durationMs: Long, positionMs: Long): MixPlan? {
-        val snapshot = settings
-        return withContext(Dispatchers.IO) {
-            val out = analyzer.neuralOutgoingSignature(neuralAnalysisKey(outgoing)) ?: return@withContext null
-            val inc = analyzer.neuralIncomingSignature(neuralAnalysisKey(incoming)) ?: return@withContext null
-            TransitionPlanner.plan(PlanInput(outgoing.toPlayableTrack(), incoming.toPlayableTrack(),
-                durationMs, inc.durationMs, out, inc, snapshot, 1f, 1f,
-                earliestOutCueMs = positionMs + 2_000L)) as? MixPlan
         }
     }
 
@@ -218,33 +146,28 @@ class DualDeckTransportCoordinator @Inject constructor(
         val active = session ?: return
         runCatching {
             if (paused) {
+                active.pausedAtMs = SystemClock.elapsedRealtime()
                 active.outgoing.pause()
                 active.incoming.pause()
             } else {
+                if (active.pausedAtMs > 0L) active.pausedTotalMs += SystemClock.elapsedRealtime() - active.pausedAtMs
+                active.pausedAtMs = 0L
                 active.outgoing.play()
                 active.incoming.play()
             }
         }
     }
 
-    fun updateHardwareBypassState(active: Boolean, bitPerfectRequested: Boolean = active) {
-        this.bitPerfectRequested = bitPerfectRequested
+    fun updateHardwareBypassState(active: Boolean, requested: Boolean = active) {
         hardwareBypass = active
-        if (active || (settings.neuralMixEnabled && bitPerfectRequested)) {
-            analyzer.cancelNeuralWork()
-            endTransition()
-            _telemetry.value = idleTelemetry()
-        }
+        requestedBitPerfect = requested
+        if (active || (settings.fusionEnabled && requested)) endTransition()
     }
 
     /** Listen Together keeps every listener on the same song edge: no mixing. */
     fun setJamActive(active: Boolean) {
         jamActive = active
-        if (active) {
-            analyzer.cancelNeuralWork()
-            endTransition()
-            _telemetry.value = idleTelemetry()
-        }
+        if (active) endTransition()
     }
 
     /**
@@ -257,7 +180,7 @@ class DualDeckTransportCoordinator @Inject constructor(
 
     fun onTick(tick: Tick) {
         if (session != null) return
-        if (!isEnabled || hardwareBypass || jamActive) {
+        if (!isEnabled || hardwareBypass || (settings.fusionEnabled && requestedBitPerfect) || jamActive) {
             resetPlan()
             return
         }
@@ -271,36 +194,34 @@ class DualDeckTransportCoordinator @Inject constructor(
             resetPlan()
             return
         }
-        val neural = settings.neuralMixEnabled
-        if (neural && tick.neuralSelectionPending) { resetPlan(); return }
-        val outKey = if (neural) neuralAnalysisKey(currentItem) else analysisKey(currentItem)
-        val inKey = if (neural) neuralAnalysisKey(nextItem) else analysisKey(nextItem)
+        val outKey = if (settings.fusionEnabled) fusionKey(currentItem) + ":out" else analysisKey(currentItem)
+        val inKey = if (settings.fusionEnabled) fusionKey(nextItem) + ":in" else analysisKey(nextItem)
         val pair = "$outKey>$inKey"
         if (pair != pairKey) {
             resetPlan()
             pairKey = pair
         }
         val remaining = tick.durationMs - tick.positionMs
-        if (!neural && tick.positionMs < tick.durationMs / 4 && remaining > LOOK_AHEAD_MS) return
-        requestAnalysis(outKey, current, currentItem)
-        requestAnalysis(inKey, next, nextItem, introOnly = neural)
-        val outSignature = if (neural) analyzer.neuralOutgoingSignature(outKey) else analyzer.signature(outKey)
-        val inSignature = if (neural) analyzer.neuralIncomingSignature(inKey) else analyzer.signature(inKey)
+        if (!settings.fusionEnabled && tick.positionMs < tick.durationMs / 4 && remaining > LOOK_AHEAD_MS) return
+
+        if (settings.fusionEnabled) {
+            analysisInput?.invoke(currentItem)?.let { analyzer.requestFusionEdge(outKey, current, it, true, tick.durationMs) }
+            analysisInput?.invoke(nextItem)?.let { analyzer.requestFusionEdge(inKey, next, it, false, next.durationMs ?: 0L) }
+        } else {
+            requestAnalysis(outKey, current, currentItem)
+            requestAnalysis(inKey, next, nextItem)
+        }
+        val outSignature = if (settings.fusionEnabled) analyzer.fusionSignature(outKey) else analyzer.signature(outKey)
+        val inSignature = if (settings.fusionEnabled) analyzer.fusionSignature(inKey) else analyzer.signature(inKey)
         // Mid-glide after a beatmix the deck runs at the matched tempo, not the user's.
         val userParameters = userParametersFor(tick.primary) ?: tick.primary.playbackParameters
         val inputs = "${outSignature != null}|${inSignature != null}|${tick.durationMs / 1_000}|" +
-            "${userParameters.speed}|${userParameters.pitch}" +
-            (if (neural) "|${outSignature?.key}|${inSignature?.key}|${outSignature?.vocals != null}|${inSignature?.vocals != null}|${outSignature?.intro != null}|${inSignature?.outro != null}" else "")
-        val settled = if (neural) analyzer.isOutroSettled(outKey) && analyzer.isIntroSettled(inKey)
+            "${userParameters.speed}|${userParameters.pitch}"
+        val settled = if (settings.fusionEnabled) analyzer.fusionSettled(outKey) && analyzer.fusionSettled(inKey)
             else analyzer.isSettled(outKey) && analyzer.isSettled(inKey)
-        // A cache update can change grids, phrase marks or lyrics under the same
-        // storage key. Replan only for changed evidence, not every playback tick.
-        val evidenceChanged = neural && (planContext?.outgoingSignature != outSignature ||
-            planContext?.incomingSignature != inSignature || planContext?.outgoingDurationMs != tick.durationMs)
-        if ((inputs != decisionInputs || evidenceChanged) && (settled || remaining <= DECIDE_BY_REMAINING_MS)) {
+        if (inputs != decisionInputs && (settled || remaining <= DECIDE_BY_REMAINING_MS)) {
             decisionInputs = inputs
-            decision = TransitionPlanner.plan(
-                PlanInput(
+            val input = PlanInput(
                     outgoing = current,
                     incoming = next,
                     outgoingDurationMs = tick.durationMs,
@@ -310,12 +231,9 @@ class DualDeckTransportCoordinator @Inject constructor(
                     settings = settings,
                     userSpeed = userParameters.speed,
                     userPitch = userParameters.pitch,
-                    earliestOutCueMs = if (neural) tick.positionMs + 2_000L else 0L,
-                ),
-            ).also {
-                logDecision(current, next, it)
-                if (settings.neuralMixEnabled) Log.i(TAG, "NeuralMix analysis: outgoing=${analyzer.outroStatus(outKey)} incoming=${analyzer.status(inKey, introOnly = true)}")
-            }
+                )
+            decision = (if (settings.fusionEnabled) com.lastwave.app.playback.neuralmix.FusionPlanner.plan(input)
+                else TransitionPlanner.plan(input)).also { logDecision(current, next, it) }
             planContext = PlanContext(current, next, tick.durationMs, outSignature, inSignature)
             cuedStandbyFor = null
         }
@@ -323,8 +241,9 @@ class DualDeckTransportCoordinator @Inject constructor(
 
         val plan = decision as? MixPlan ?: return
         val standby = tick.standby ?: return
-        if (standby.currentMediaItem?.mediaId != nextItem.mediaId ||
-            standby.currentMediaItem?.let { if (neural) neuralAnalysisKey(it) else analysisKey(it) } != inKey) return
+        val standbyItem = standby.currentMediaItem ?: return
+        if (standbyItem.mediaId != nextItem.mediaId) return
+        if (settings.fusionEnabled && analysisKey(standbyItem) != analysisKey(nextItem)) return
         val startIn = (plan.cueInMs - (if (plan.beatLocked) LOCK_LEAD_MS * plan.tempoRatio else 0f).toLong())
             .coerceAtLeast(0L)
         // Cue the standby while it is still idle so it is buffered at the cue point, not at 0:00.
@@ -336,32 +255,22 @@ class DualDeckTransportCoordinator @Inject constructor(
             if (plan.beatLocked) armedKicks = deckSink?.invoke(tick.primary)?.kicks?.also { it.enabled = true }
         }
         if (transportPaused || !tick.primary.playWhenReady || standby.playbackState != Player.STATE_READY) return
-        if (neural && inSignature != null && standby.duration > 0L && abs(standby.duration - inSignature.durationMs) > 2_000L) {
-            // The real decoder disagrees with the analyzed rendition. Do not use
-            // its cue/grid; preserve normal playback rather than trim the wrong edit.
-            decision = MixBypass("Incoming decoded duration differs from acoustic analysis")
-            publishPlan(next)
-            return
-        }
         val startOutAt = plan.cueOutMs - ((plan.cueInMs - startIn) / plan.tempoRatio).toLong()
         if (tick.positionMs < startOutAt) return
-        val runPlan = if (tick.positionMs > plan.cueOutMs + LATE_START_TOLERANCE_MS) {
-            if (neural && plan.beatLocked) {
-                val later = TransitionPlanner.plan(PlanInput(current, next, tick.durationMs,
-                    inSignature?.durationMs ?: next.durationMs ?: 0L, outSignature, inSignature,
-                    settings, userParameters.speed, userParameters.pitch,
-                    earliestOutCueMs = tick.positionMs + LOCK_LEAD_MS + 500L)) as? MixPlan
-                if (later?.beatLocked == true) {
-                    decision = later
-                    cuedStandbyFor = null
-                    publishPlan(next)
-                    return // re-cue the standby on the next tick before starting
-                }
-            }
+        var runPlan = if (tick.positionMs > plan.cueOutMs + LATE_START_TOLERANCE_MS) {
             latePlan(plan, tick.positionMs) ?: return
         } else {
             plan
         }
+        // No EQ-capable processed sink: do not advertise or execute a bass swap.
+        if (settings.fusionEnabled && runPlan.bassSwapAtMs != null &&
+            (deckSink?.invoke(tick.primary) == null || deckSink?.invoke(standby) == null)) {
+            runPlan = runPlan.copy(shape = MixShape.CINEMATIC, bassSwapAtMs = null,
+                bassSwapRampMs = 0L, style = if (runPlan.beatLocked) runPlan.style
+                else com.lastwave.app.playback.automix.api.TransitionStyle.PERCEPTUAL_FADE)
+        }
+        if (settings.fusionEnabled && runPlan.echoDelayUs != null && deckSink?.invoke(tick.primary) == null)
+            runPlan = runPlan.copy(echoDelayUs = null)
         // A beat-locked deck starts where the outgoing song actually is, not where the tick expected it.
         val from = if (runPlan.beatLocked) runPlan.incomingTimeFor(tick.positionMs).coerceAtLeast(0L) else runPlan.cueInMs
         start(tick.primary, standby, runPlan, from)
@@ -375,28 +284,18 @@ class DualDeckTransportCoordinator @Inject constructor(
             cueOutMs = positionMs,
             cueInMs = plan.cueInMs,
             overlapMs = minOf(left, LATE_FADE_MS),
-            shape = MixShape.EQUAL_POWER,
+            shape = if (settings.fusionEnabled) MixShape.CINEMATIC else MixShape.EQUAL_POWER,
             style = com.lastwave.app.playback.automix.api.TransitionStyle.PERCEPTUAL_FADE,
-            neuralMode = plan.neuralMode,
-            neuralScore = plan.neuralScore,
-            neuralReason = if (plan.neuralMode) "Late start: shortened conservative fade" else null,
         )
         decision = late
         return late
     }
 
-    private fun start(outgoing: ExoPlayer, incoming: ExoPlayer, requestedPlan: MixPlan, startIn: Long) {
+    private fun start(outgoing: ExoPlayer, incoming: ExoPlayer, plan: MixPlan, startIn: Long) {
         finishTempoGlide()
         val userParameters = outgoing.playbackParameters
         val outSink = deckSink?.invoke(outgoing)
         val inSink = deckSink?.invoke(incoming)
-        val needsEq = requestedPlan.bassSwapAtMs != null || requestedPlan.shape == MixShape.FILTER_FADE
-        val needsEcho = requestedPlan.shape == MixShape.ECHO_OUT
-        val plan = if (requestedPlan.neuralMode && ((needsEq && (outSink == null || inSink == null)) || (needsEcho && outSink == null))) {
-            requestedPlan.copy(shape = MixShape.EQUAL_POWER, bassSwapAtMs = null, bassSwapRampMs = 0L,
-                style = if (requestedPlan.beatLocked) requestedPlan.style else com.lastwave.app.playback.automix.api.TransitionStyle.PERCEPTUAL_FADE,
-                neuralReason = "Effect taps unavailable; equal-power blend")
-        } else requestedPlan
         incoming.volume = 0f
         if (abs(incoming.currentPosition - startIn) > CUE_TOLERANCE_MS) incoming.seekTo(startIn)
         incoming.playbackParameters = if (plan.beatLocked) PlaybackParameters(plan.tempoRatio, 1f) else userParameters
@@ -416,21 +315,7 @@ class DualDeckTransportCoordinator @Inject constructor(
                 },
             )
         }
-        if (plan.shape == MixShape.FILTER_FADE) {
-            val ramp = plan.overlapMs * 1000L
-            outSink?.eq?.schedule(
-                bass = EqAutomation(plan.cueOutMs * 1000, 1f, 0f, ramp),
-                treble = EqAutomation(plan.cueOutMs * 1000, 1f, 0f, ramp),
-            )
-            inSink?.eq?.schedule(
-                bass = EqAutomation(plan.cueInMs * 1000, 0f, 1f, (ramp * plan.tempoRatio).toLong()),
-                treble = EqAutomation(plan.cueInMs * 1000, 0f, 1f, (ramp * plan.tempoRatio).toLong()),
-            )
-        }
-        if (plan.shape == MixShape.ECHO_OUT) {
-            val delayUs = (60_000_000.0 / (plan.bpm ?: 120f)).toLong()
-            outSink?.echo?.schedule(plan.cueOutMs * 1000, plan.overlapMs * 1000, delayUs)
-        }
+        plan.echoDelayUs?.let { outSink?.echo?.schedule(plan.cueOutMs * 1000, plan.overlapMs * 1000, it) }
         if (plan.beatLocked) {
             outSink?.kicks?.enabled = true
             inSink?.kicks?.enabled = true
@@ -441,23 +326,23 @@ class DualDeckTransportCoordinator @Inject constructor(
         val started = Session(
             outgoing, incoming, plan, userParameters,
             outSink, inSink,
-            SystemClock.elapsedRealtime(),
+            SystemClock.elapsedRealtime(), settings.fusionEnabled,
         )
         session = started
         _telemetry.update {
             it.copy(
                 phase = BlendPhase.BLENDING,
-                engine = if (plan.neuralMode) MixEngine.NEURALMIX else MixEngine.AUTOMIX,
+                fusion = started.fusion,
+                outgoingGain = outgoing.volume, incomingGain = incoming.volume,
+                beatSyncLost = false, effectsAvailable = (plan.bassSwapAtMs != null && outSink != null && inSink != null) || (plan.echoDelayUs != null && outSink != null),
                 blendProgress = 0f,
                 activeTransitionStyle = plan.style,
                 spliceStartPositionMs = plan.cueOutMs,
                 spliceDurationMs = plan.overlapMs,
-                syncedBpm = plan.bpm.takeIf { plan.beatLocked },
+                syncedBpm = plan.bpm,
                 harmonicKeyPair = plan.keyPair,
                 isVocalProtected = plan.vocalSafe,
                 view = mixView(plan),
-                beatClockAligned = false,
-                beatLockLost = false,
             )
         }
         Log.i(TAG, "Blend start: ${describe(plan)} incomingAt=${startIn}ms")
@@ -467,23 +352,15 @@ class DualDeckTransportCoordinator @Inject constructor(
     private suspend fun run(active: Session) {
         val lock = if (active.plan.beatLocked) PhaseLock(active.plan, active.outgoingTaps?.kicks, active.incomingTaps?.kicks) else null
         val level = LevelGuide(active.outgoingTaps?.level, active.incomingTaps?.level)
-        var lastTick = SystemClock.elapsedRealtime()
-        var activeElapsed = 0L
-        var maxProgress = 0f
-        var clockAligned = false
         while (scope.isActive) {
             delay(TICK_MS)
-            val now = SystemClock.elapsedRealtime()
-            val delta = (now - lastTick).coerceAtLeast(0L)
-            lastTick = now
             if (transportPaused) {
                 lock?.reset()
                 continue
             }
             val outgoing = active.outgoing
             val incoming = active.incoming
-            activeElapsed += delta
-            val elapsed = if (active.plan.neuralMode) activeElapsed else now - active.startedAtMs
+            val elapsed = SystemClock.elapsedRealtime() - active.startedAtMs - active.pausedTotalMs
             val outgoingDone = outgoing.playbackState == Player.STATE_ENDED || outgoing.playerError != null
             if (incoming.playerError != null) {
                 Log.w(TAG, "Incoming deck failed mid-blend", incoming.playerError)
@@ -493,32 +370,26 @@ class DualDeckTransportCoordinator @Inject constructor(
             val inPos = incoming.currentPosition
             // Progress follows the incoming deck's own clock: if it stalls
             // buffering, the blend waits instead of fading into silence.
-            val rawProgress = ((inPos - active.plan.cueInMs).toFloat() /
+            val progress = ((inPos - active.plan.cueInMs).toFloat() /
                 (active.plan.overlapMs * active.plan.tempoRatio)).coerceIn(0f, 1f)
-            val progress = if (active.plan.neuralMode) maxOf(maxProgress, rawProgress) else rawProgress
-            maxProgress = progress
             lock?.update(outgoing, incoming, progress)
-            if (lock?.clockAligned == true) clockAligned = true
             val (outGain, inGain) = MixCurve.gains(progress, active.plan.shape)
-            val suggestedTrim = level.correction(progress, if (outgoingDone) 0f else outGain, inGain)
-            // NeuralMix's two independent output paths have no shared PCM limiter.
-            // Cap their nominal summed gain, including level correction, at unity.
-            val sum = (if (outgoingDone) 0f else outGain) + inGain
-            val trim = if (active.plan.neuralMode && sum > 0f) minOf(suggestedTrim, 1f / sum) else suggestedTrim
+            val correction = level.correction(progress, if (outgoingDone) 0f else outGain, inGain)
+            // No shared output limiter on this backend. Conservative commanded sum only.
+            val trim = if (active.fusion) minOf(correction, 1f / (outGain + inGain).coerceAtLeast(1f)) else correction
             outgoing.volume = if (outgoingDone) 0f else (outGain * trim * baseVolume).coerceAtMost(1f)
             incoming.volume = (inGain * trim * baseVolume).coerceAtMost(1f)
             _telemetry.update { it.copy(blendProgress = progress,
-                beatClockAligned = active.plan.neuralMode && clockAligned && lock?.lost != true,
-                beatLockLost = active.plan.neuralMode && lock?.lost == true) }
+                outgoingGain = if (active.fusion) outgoing.volume else null,
+                incomingGain = if (active.fusion) incoming.volume else null,
+                beatSyncLost = active.fusion && lock?.lost == true) }
             if (!active.handedOver && (progress >= MixCurve.handOverPoint(active.plan.shape) || outgoingDone)) {
                 handOver(active)
             }
             // A deck that never starts must not hold the queue forever.
-            val overdue = elapsed > (if (active.plan.neuralMode) active.plan.overlapMs.toDouble() else active.plan.overlapMs / active.plan.tempoRatio.toDouble()) + LOCK_LEAD_MS + WATCHDOG_SLACK_MS
-            if (overdue && progress < 1f && active.plan.neuralMode) {
-                Log.w(TAG, "NeuralMix transition stalled; recovering playback")
+            val overdue = elapsed > active.plan.overlapMs / active.plan.tempoRatio + LOCK_LEAD_MS + WATCHDOG_SLACK_MS
+            if (active.fusion && overdue && progress < 1f && !active.handedOver && !outgoingDone) {
                 endTransition()
-                reportUnmixedAdvance("Transition interrupted before completion")
                 return
             }
             if (progress >= 1f || overdue) break
@@ -547,15 +418,16 @@ class DualDeckTransportCoordinator @Inject constructor(
         active.incoming.volume = baseVolume
         active.outgoingTaps?.eq?.clear()
         active.incomingTaps?.eq?.restore()
-        if (active.plan.beatLocked) glideTempo(active.incoming, active.userParameters, active.plan.neuralMode)
+        if (active.plan.beatLocked) glideTempo(active.incoming, active.userParameters)
         runCatching { onTransitionComplete?.invoke() }
         Log.i(TAG, "Blend complete")
         resetPlan(keepTelemetry = true)
-        _telemetry.update { it.copy(phase = BlendPhase.MIX_COMPLETED, blendProgress = 1f) }
+        _telemetry.update { it.copy(phase = BlendPhase.MIX_COMPLETED, blendProgress = 1f,
+            outgoingGain = 0f, incomingGain = baseVolume, effectsAvailable = false) }
         scope.launch {
             delay(COMPLETED_BADGE_MS)
             if (session == null && _telemetry.value.phase == BlendPhase.MIX_COMPLETED) {
-                _telemetry.value = idleTelemetry()
+                _telemetry.value = DeckBlendTelemetry.IDLE
             }
         }
     }
@@ -573,7 +445,6 @@ class DualDeckTransportCoordinator @Inject constructor(
         val active = session
         if (active == null) {
             resetPlan()
-            if (_telemetry.value.noMixCompleted) _telemetry.value = idleTelemetry()
             return
         }
         session = null
@@ -600,9 +471,9 @@ class DualDeckTransportCoordinator @Inject constructor(
 
     private fun stopKickTaps(active: Session) {
         for (taps in listOfNotNull(active.outgoingTaps, active.incomingTaps)) {
-            taps.echo.clear()
             taps.kicks.enabled = false
             taps.level.enabled = false
+            taps.echo.clear()
         }
     }
 
@@ -614,24 +485,17 @@ class DualDeckTransportCoordinator @Inject constructor(
     }
 
     /** Eases the incoming deck from the matched tempo back to the user's speed, too slowly to hear. */
-    private fun glideTempo(deck: ExoPlayer, target: PlaybackParameters, neural: Boolean) {
+    private fun glideTempo(deck: ExoPlayer, target: PlaybackParameters) {
         val from = deck.playbackParameters.speed
         if (abs(from - target.speed) < 0.001f) {
             runCatching { deck.playbackParameters = target }
             return
         }
-        if (neural && !settings.neuralSmoothRestore) {
-            runCatching { deck.playbackParameters = target }
-            return
-        }
         tempoOwned = deck to target
         tempoRestore = scope.launch {
-            val steps = if (neural) 80 else GLIDE_STEPS
-            for (step in 1..steps) {
+            for (step in 1..GLIDE_STEPS) {
                 delay(GLIDE_STEP_MS)
-                val t = step.toFloat() / steps
-                val fraction = if (neural) t * t * (3f - 2f * t) else t
-                val speed = from + (target.speed - from) * fraction
+                val speed = from + (target.speed - from) * step / GLIDE_STEPS
                 runCatching { deck.playbackParameters = PlaybackParameters(speed, target.pitch) }
             }
             tempoOwned = null
@@ -645,23 +509,13 @@ class DualDeckTransportCoordinator @Inject constructor(
         runCatching { owned.first.playbackParameters = owned.second }
     }
 
-    private fun requestAnalysis(key: String, track: PlayableTrack, item: MediaItem, introOnly: Boolean = false) {
-        val settled = when {
-            introOnly -> analyzer.isIntroSettled(key)
-            settings.neuralMixEnabled -> analyzer.isOutroSettled(key)
-            else -> analyzer.isSettled(key)
-        }
-        if (settled) return
+    private fun requestAnalysis(key: String, track: PlayableTrack, item: MediaItem) {
+        if (analyzer.isSettled(key)) return
         val input = analysisInput?.invoke(item) ?: return
-        when {
-            introOnly -> analyzer.requestIntro(key, track, input)
-            settings.neuralMixEnabled -> analyzer.requestOutro(key, track, input)
-            else -> analyzer.request(key, track, input)
-        }
+        analyzer.request(key, track, input)
     }
 
     private fun publishPlan(next: PlayableTrack) {
-        if (_telemetry.value.noMixCompleted && selectedEngine() == MixEngine.NEURALMIX) return
         val preview = TrackChromeSummary(
             title = next.title,
             artist = next.artist,
@@ -669,13 +523,13 @@ class DualDeckTransportCoordinator @Inject constructor(
             durationMs = next.durationMs ?: 0L,
         )
         _telemetry.value = when (val current = decision) {
-            null -> DeckBlendTelemetry(phase = BlendPhase.PRE_ANALYZING, incomingTrackPreview = preview, engine = selectedEngine())
-            is MixBypass -> idleTelemetry().copy(noMixReason = current.reason)
+            null -> DeckBlendTelemetry(phase = BlendPhase.PRE_ANALYZING, incomingTrackPreview = preview, fusion = settings.fusionEnabled)
+            is MixBypass -> DeckBlendTelemetry.IDLE
             is MixPlan -> DeckBlendTelemetry(
                 phase = BlendPhase.ARMED,
-                engine = if (current.neuralMode) MixEngine.NEURALMIX else MixEngine.AUTOMIX,
+                fusion = settings.fusionEnabled,
                 activeTransitionStyle = current.style,
-                syncedBpm = current.bpm.takeIf { current.beatLocked },
+                syncedBpm = current.bpm,
                 harmonicKeyPair = current.keyPair,
                 spliceStartPositionMs = current.cueOutMs,
                 spliceDurationMs = current.overlapMs,
@@ -689,13 +543,14 @@ class DualDeckTransportCoordinator @Inject constructor(
     private fun resetPlan(keepTelemetry: Boolean = false) {
         armedKicks?.enabled = false
         armedKicks = null
+        if (pairKey != null) analyzer.resetFusion()
         pairKey = null
         decision = null
         decisionInputs = null
         cuedStandbyFor = null
         planContext = null
-        if (!keepTelemetry && _telemetry.value.phase != BlendPhase.MIX_COMPLETED && !_telemetry.value.noMixCompleted) {
-            _telemetry.value = idleTelemetry()
+        if (!keepTelemetry && (_telemetry.value.phase != BlendPhase.MIX_COMPLETED || _telemetry.value.fusion)) {
+            _telemetry.value = DeckBlendTelemetry.IDLE
         }
     }
 
@@ -733,11 +588,7 @@ class DualDeckTransportCoordinator @Inject constructor(
             bars = plan.bars,
             style = plan.style,
             keyPair = plan.keyPair,
-            neuralMode = plan.neuralMode,
-            neuralScore = plan.neuralScore?.score,
-            neuralCoverage = plan.neuralScore?.coverage,
-            neuralComponents = plan.neuralScore?.components.orEmpty(),
-            neuralReason = plan.neuralReason,
+            echoDelayUs = plan.echoDelayUs,
         )
     }
 
@@ -752,7 +603,7 @@ class DualDeckTransportCoordinator @Inject constructor(
     private fun describe(plan: MixPlan) =
         "${plan.style} ${plan.shape} out=${plan.cueOutMs}ms in=${plan.cueInMs}ms len=${plan.overlapMs}ms " +
             "tempo=${plan.tempoRatio} bpm=${plan.bpm} keys=${plan.keyPair} bassSwap=${plan.bassSwapAtMs} " +
-            "vocalSafe=${plan.vocalSafe} neural=${plan.neuralMode} score=${plan.neuralScore?.score} coverage=${plan.neuralScore?.coverage} reason=${plan.neuralReason}"
+            "vocalSafe=${plan.vocalSafe}"
 
     /**
      * Keeps the summed level on a straight line from the outgoing song's own
@@ -811,14 +662,13 @@ class DualDeckTransportCoordinator @Inject constructor(
         private var seeks = 0
         private var lastSpeed = plan.tempoRatio
         private var givenUp = false
+        val lost: Boolean get() = givenUp
         private var badSinceMs = 0L
         /** How long a seek takes to become audible; learned from the first seek's miss. */
         private var seekLatencyMs = 0.0
         private var measuringSeek = false
         private var correctionMs = 0.0
         private var loggedCorrection = false
-        val lost: Boolean get() = givenUp
-        val clockAligned: Boolean get() = !givenUp && samples >= SETTLE_SAMPLES && abs(smoothed) <= SEEK_THRESHOLD_MS
 
         fun reset() {
             samples = 0
@@ -854,15 +704,14 @@ class DualDeckTransportCoordinator @Inject constructor(
             if (abs(smoothed) > GIVE_UP_MS) {
                 if (badSinceMs == 0L) badSinceMs = now
                 if (now - badSinceMs > GIVE_UP_AFTER_MS) {
-                    Log.w(TAG, "Beat lock lost (${smoothed.toInt()}ms); continuing scheduled blend without phase corrections")
+                    Log.w(TAG, "Beat lock lost (${smoothed.toInt()}ms); continuing as a plain fade")
                     givenUp = true
                 }
             } else {
                 badSinceMs = 0L
             }
             val correction = if (abs(smoothed) < DEADBAND_MS) 0.0 else (-smoothed / CORRECTION_HORIZON_MS).coerceIn(-MAX_NUDGE, MAX_NUDGE)
-            val requested = (plan.tempoRatio * (1.0 + correction)).toFloat()
-            setSpeed(incoming, if (plan.neuralMode) requested.coerceIn(0.92f, 1.08f) else requested)
+            setSpeed(incoming, (plan.tempoRatio * (1.0 + correction)).toFloat())
         }
 
         /**
@@ -926,15 +775,7 @@ class DualDeckTransportCoordinator @Inject constructor(
 
         /** One stream, one analysis: the cache key the player itself uses, else the media id. */
         fun analysisKey(item: MediaItem): String = item.localConfiguration?.customCacheKey ?: item.mediaId
-
-        /** NeuralMix does not trust a song-title key for distinct local recordings. */
-        fun neuralAnalysisKey(item: MediaItem): String {
-            val config = item.localConfiguration
-            val uri = config?.uri
-            val file = if (uri?.scheme == "file") uri.path?.let { java.io.File(it) } else null
-            return com.lastwave.app.playback.automix.neuralmix.NeuralSourceIdentity.key(
-                uri?.scheme, config?.customCacheKey, uri?.toString(), item.mediaId,
-                file?.length(), file?.lastModified())
-        }
+        private fun fusionKey(item: MediaItem): String =
+            "${item.mediaId}\u0000${analysisKey(item)}\u0000${item.localConfiguration?.uri}"
     }
 }

@@ -54,9 +54,9 @@ fun AudioQualityMixBadge(
     ) { phase ->
         when (phase) {
             BlendPhase.BLENDING -> {
-                val bpmText = telemetry.syncedBpm?.let { "${it.toInt()} BPM" } ?: ""
+                val bpmText = telemetry.syncedBpm?.takeUnless { telemetry.fusion && telemetry.beatSyncLost }?.let { "${it.toInt()} BPM" } ?: ""
                 val mixingText = buildString {
-                    append(telemetry.mixName)
+                    append(if (telemetry.fusion) "NeuralMix" else "AutoMix")
                     if (bpmText.isNotEmpty()) append(" \u2022 ").append(bpmText)
                 }
 
@@ -79,7 +79,7 @@ fun AudioQualityMixBadge(
             }
 
             BlendPhase.MIX_COMPLETED -> {
-                val bpmText = telemetry.syncedBpm?.let { " \u2022 ${it.toInt()} BPM" } ?: ""
+                val bpmText = telemetry.syncedBpm?.takeUnless { telemetry.fusion && telemetry.beatSyncLost }?.let { " \u2022 ${it.toInt()} BPM" } ?: ""
                 Box(
                     modifier = Modifier
                         .clip(pillShape)
@@ -88,10 +88,7 @@ fun AudioQualityMixBadge(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = if (telemetry.isNeuralMix)
-                            if (telemetry.activeTransitionStyle == com.lastwave.app.playback.automix.api.TransitionStyle.HARMONIC_BEATMIX)
-                                "NeuralMix · Mixed$bpmText" else "NeuralMix · Not beat-mixed"
-                        else "Mixed ✓$bpmText",
+                        text = "Mixed ✓$bpmText",
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold,

@@ -98,7 +98,7 @@ object TrackAnalyzer {
     private const val PHRASE_MIN_DB = 2.0
     private const val BAND_RANGE_DB = 48.0
 
-    fun analyze(pcm: FloatArray, sampleRate: Int, startMs: Double, tempoOnly: Boolean = false): WindowAnalysis {
+    fun analyze(pcm: FloatArray, sampleRate: Int, startMs: Double): WindowAnalysis {
         val endMs = startMs + pcm.size * 1000.0 / sampleRate
         val onsets = onsetFrames(pcm, sampleRate)
         val frameMs = HOP * 1000.0 / sampleRate
@@ -110,7 +110,7 @@ object TrackAnalyzer {
         val audibleStart = level.firstAudible()?.let { frameCenterMs(it.toDouble()).toLong() }
         val audibleEnd = level.lastAudible()?.let { frameCenterMs(it.toDouble()).toLong() }
         val enough = pcm.size >= sampleRate * MIN_ANALYSIS_SECONDS
-        val grid = if (enough) fitGrid(onsets, sampleRate.toDouble() / HOP, tempoOnly)?.let { fit ->
+        val grid = if (enough) fitGrid(onsets, sampleRate.toDouble() / HOP)?.let { fit ->
             BeatGrid(
                 bpm = fit.bpm.toFloat(),
                 downbeatMs = onsetMs(fit.downbeatFrame),
@@ -120,7 +120,7 @@ object TrackAnalyzer {
         } else {
             null
         }
-        val key = if (enough && !tempoOnly) estimateKey(pcm, sampleRate) else null
+        val key = if (enough) estimateKey(pcm, sampleRate) else null
         val fadeStartFrame = level.fadeOutStart()
         return WindowAnalysis(
             startMs = startMs.toLong(),
@@ -137,7 +137,7 @@ object TrackAnalyzer {
             },
             fadeStartMs = fadeStartFrame?.let { frameCenterMs(it.toDouble()).toLong() },
             intro = if (level.startsCold()) IntroStyle.COLD else IntroStyle.BUILD,
-            phrases = if (tempoOnly) emptyList() else grid?.let { phraseMarks(it, onsets.rmsDb, frameCenterMs) }.orEmpty(),
+            phrases = grid?.let { phraseMarks(it, onsets.rmsDb, frameCenterMs) }.orEmpty(),
             bands = bandColumns(onsets.bandEnergy, frameMs),
         )
     }
@@ -265,28 +265,10 @@ object TrackAnalyzer {
 
     private class GridFit(val bpm: Double, val downbeatFrame: Double, val confidence: Double, val barConfidence: Double)
 
-    private fun fitGrid(onsets: Onsets, framesPerSecond: Double, refineTempo: Boolean): GridFit? {
+    private fun fitGrid(onsets: Onsets, framesPerSecond: Double): GridFit? {
         val novelty = onsets.novelty
         if (novelty.size < framesPerSecond * MIN_ANALYSIS_SECONDS || novelty.all { it == 0f }) return null
-        var coarse = coarsePeriod(novelty, framesPerSecond) ?: return null
-        if (refineTempo) {
-            // A kick on alternate beats can make autocorrelation prefer half
-            // tempo. Only double the estimate if the intervening beats have
-            // their own consistently measured onsets; do not fold BPM in ranking.
-            val halfPeriod = coarse / 2.0
-            if (60.0 * framesPerSecond / halfPeriod <= MAX_BPM) {
-                val (phase, _) = bestPhase(novelty, halfPeriod, 0, novelty.size)
-                val beats = generateSequence(phase) { it + halfPeriod }.takeWhile { it < novelty.size - 1 }.toList()
-                val even = beats.filterIndexed { i, _ -> i % 2 == 0 }
-                val odd = beats.filterIndexed { i, _ -> i % 2 == 1 }
-                val evenEnergy = even.map { peakNear(novelty, it) }.average()
-                val oddEnergy = odd.map { peakNear(novelty, it) }.average()
-                if (even.size >= 8 && odd.size >= 8 && beatHitRate(novelty, even) >= 0.75 &&
-                    beatHitRate(novelty, odd) >= 0.75 && minOf(evenEnergy, oddEnergy) >= 0.18 * maxOf(evenEnergy, oddEnergy)) {
-                    coarse = halfPeriod
-                }
-            }
-        }
+        val coarse = coarsePeriod(novelty, framesPerSecond) ?: return null
         // Fine tempo: the comb that collects the most onset energy within +-3 %.
         var bestPeriod = coarse
         var bestScore = -1.0
@@ -300,18 +282,7 @@ object TrackAnalyzer {
             }
             step++
         }
-        if (refineTempo) {
-            val center = bestPeriod
-            // Re-evaluate the center at the same finer phase resolution, then
-            // fit the fractional period at 0.025% increments using the same PCM.
-            bestScore = bestPhase(novelty, center, 0, novelty.size, 0.25).second
-            for (fine in -4..4) {
-                val period = center * (1.0 + fine * 0.00025)
-                val score = bestPhase(novelty, period, 0, novelty.size, 0.25).second
-                if (score > bestScore) { bestScore = score; bestPeriod = period }
-            }
-        }
-        val (phase, _) = bestPhase(novelty, bestPeriod, 0, novelty.size, if (refineTempo) 0.25 else 0.5)
+        val (phase, _) = bestPhase(novelty, bestPeriod, 0, novelty.size)
         val beats = generateSequence(phase) { it + bestPeriod }.takeWhile { it < novelty.size - 1 }.toList()
         if (beats.size < 16) return null
 
@@ -366,7 +337,7 @@ object TrackAnalyzer {
     }
 
     /** Phase (frames, within one period) whose comb collects the most onset energy, and that mean energy. */
-    private fun bestPhase(novelty: FloatArray, period: Double, from: Int, until: Int, phaseStep: Double = 0.5): Pair<Double, Double> {
+    private fun bestPhase(novelty: FloatArray, period: Double, from: Int, until: Int): Pair<Double, Double> {
         var bestPhase = 0.0
         var bestScore = -1.0
         var phase = 0.0
@@ -384,7 +355,7 @@ object TrackAnalyzer {
                 bestScore = score
                 bestPhase = from + phase
             }
-            phase += phaseStep
+            phase += 0.5
         }
         // Report the phase relative to frame 0 so the halves are comparable.
         return (bestPhase % period) to bestScore

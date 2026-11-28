@@ -45,7 +45,7 @@ import java.util.ArrayDeque
 import java.util.IdentityHashMap
 import kotlin.math.roundToLong
 
-internal enum class WaveformPreviewStatus { READY, LOADING }
+internal enum class WaveformPreviewStatus { READY, LOADING, UNAVAILABLE }
 
 internal data class AutoMixWaveformPreview(
     val view: MixView,

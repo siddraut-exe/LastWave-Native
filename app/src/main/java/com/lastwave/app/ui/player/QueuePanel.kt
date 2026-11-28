@@ -59,8 +59,6 @@ import kotlin.math.cos
 import kotlin.math.sin
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.ui.draw.blur
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.layout.boundsInRoot
@@ -338,21 +336,6 @@ internal fun QueuePanel(
     modifier: Modifier = Modifier,
 ) {
     val isQueueLocked = isQueueLockedState
-    val neuralQueue by player.neuralQueueState.collectAsStateWithLifecycle()
-    val neuralMode = state.deckBlendTelemetry.isNeuralMix && state.currentIndex in state.queue.indices
-    val neuralStateMatches = neuralMode && state.current?.let(player::neuralQueueKey) == neuralQueue.currentKey
-    val neuralKeys = remember(state.queue) { state.queue.map(player::neuralQueueKey) }
-    val duplicateNeuralKeys = remember(neuralKeys) { neuralKeys.groupingBy { it }.eachCount().filterValues { it > 1 }.keys }
-    val neuralPriorityCount = if (!neuralMode) 0 else if (neuralStateMatches && neuralQueue.committed) {
-        if (neuralQueue.priorityKeys.firstOrNull() != null && neuralQueue.priorityKeys.firstOrNull() == neuralKeys.getOrNull(state.currentIndex + 1)) 1 else 0
-    } else 0
-    val neuralEnd = state.currentIndex + neuralPriorityCount
-    val neuralStatus = when {
-        state.deckBlendTelemetry.isBlendingActive -> state.deckBlendTelemetry.mixStatusLabel
-        neuralStateMatches -> neuralQueue.stage
-        state.deckBlendTelemetry.noMixCompleted -> "NeuralMix didn’t mix"
-        else -> "Waiting for analysis"
-    }
     val listState = rememberLazyListState()
     val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
@@ -372,11 +355,10 @@ internal fun QueuePanel(
 
     // Stable keys so animateItem() can animate moves instead of treating
     // every shifted row as a new item. Duplicates get occurrence suffixes.
-    val queueKeys = remember(state.queue, neuralMode) {
+    val queueKeys = remember(state.queue) {
         val counts = mutableMapOf<String, Int>()
-        state.queue.mapIndexed { index, item ->
-            val neuralKey = neuralKeys[index]
-            val base = if (neuralMode && neuralKey !in duplicateNeuralKeys) "neural:$neuralKey" else item.videoId ?: item.playbackUrl
+        state.queue.map { item ->
+            val base = item.videoId ?: item.playbackUrl
                 ?: "${item.artist}|${item.title}|${item.album}"
             val n = counts.getOrDefault(base, 0)
             counts[base] = n + 1
@@ -581,29 +563,11 @@ internal fun QueuePanel(
             }
             Spacer(Modifier.height(6.dp))
         }
-        val neuralOutline = MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
-        val neuralBackground = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.24f)
         LazyColumn(
             state = listState,
             modifier = Modifier
                 .fillMaxSize()
-                .clip(TopCurvedSectionClipShape(horizontalInset = 0.dp, cornerRadius = 28.dp))
-                .drawBehind {
-                    if (neuralMode) {
-                        val group = listState.layoutInfo.visibleItemsInfo.filter { it.index in state.currentIndex..neuralEnd }
-                        if (group.isNotEmpty()) {
-                            val radius = 20.dp.toPx()
-                            val top = if (group.first().index == state.currentIndex) group.first().offset.toFloat() else -radius
-                            val bottom = if (group.last().index == neuralEnd) (group.last().offset + group.last().size).toFloat() else size.height + radius
-                            if (bottom > top && size.width > 2f) {
-                                val position = Offset(1f, top + 1f)
-                                val bounds = Size(size.width - 2f, (bottom - top - 2f).coerceAtLeast(1f))
-                                drawRoundRect(neuralBackground, position, bounds, CornerRadius(radius))
-                                drawRoundRect(neuralOutline, position, bounds, CornerRadius(radius), style = Stroke(1.dp.toPx()))
-                            }
-                        }
-                    }
-                },
+                .clip(TopCurvedSectionClipShape(horizontalInset = 0.dp, cornerRadius = 28.dp)),
             contentPadding = PaddingValues(bottom = bottomPadding),
             verticalArrangement = Arrangement.spacedBy(GroupGap),
         ) {
@@ -636,12 +600,7 @@ internal fun QueuePanel(
                     }
                 }
                 val position = groupPositionFor(index, state.queue.size)
-                val inNeuralGroup = neuralMode && index in state.currentIndex..neuralEnd
-                val firstNeural = inNeuralGroup && isCurrent
-                val verifiedNext = inNeuralGroup && !isCurrent && neuralStateMatches && neuralQueue.committed &&
-                    index == state.currentIndex + 1 && neuralQueue.priorityKeys.firstOrNull() == neuralKeys[index]
-                val originalPosition = if (neuralStateMatches && neuralKeys[index] !in duplicateNeuralKeys) neuralQueue.originalPositions[neuralKeys[index]] else null
-                val itemShape = if (inNeuralGroup) RoundedCornerShape(12.dp) else groupShape(position)
+                val itemShape = groupShape(position)
 
                 val dismissState = androidx.compose.material3.rememberSwipeToDismissBoxState(
                     confirmValueChange = { dismissValue ->
@@ -683,40 +642,6 @@ internal fun QueuePanel(
                             alpha = if (isDragging) 0.96f else 1f
                         },
                 ) {
-                    Column(
-                        Modifier.fillMaxWidth().then(
-                            if (inNeuralGroup) Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
-                            else Modifier
-                        )
-                    ) {
-                    if (firstNeural) {
-                        Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Filled.GraphicEq, contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
-                                Spacer(Modifier.width(8.dp))
-                                Text("Neural's Queue", style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.weight(1f))
-                                if (neuralStateMatches && neuralQueue.total > 0) Text(
-                                    "${neuralQueue.attempted}/${neuralQueue.total} checked · ${neuralQueue.examined} BPM",
-                                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurface,
-                                )
-                            }
-                            if (neuralStateMatches) neuralQueue.outgoingBpm?.let { bpm ->
-                                Text("Outro ${"%.2f".format(bpm)} BPM", style = MaterialTheme.typography.labelMedium)
-                            }
-                            Text(neuralStatus, style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            if (neuralStateMatches && neuralQueue.committed && neuralPriorityCount > 0) Text(
-                                "One selected next track · remaining queue unchanged",
-                                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary,
-                            ) else if (neuralStateMatches && !neuralQueue.committed) Text(
-                                "Selecting the best available next track",
-                                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
                     androidx.compose.material3.SwipeToDismissBox(
                         state = dismissState,
                         enableDismissFromStartToEnd = false,
@@ -745,22 +670,16 @@ internal fun QueuePanel(
                                 glassModifier = Modifier.liquidGlassChrome(itemShape, LocalLiquidGlass.current),
                                 onClick = { player.seekToQueueItem(currentQueueKeys.indexOf(stableKey).takeIf { it >= 0 } ?: currentIndex) },
                                 shape = itemShape,
-                                color = if (verifiedNext) {
-                                    MaterialTheme.colorScheme.tertiaryContainer
-                                } else if (isCurrent) {
+                                color = if (isCurrent) {
                                     if (LocalLiquidGlass.current) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
                                     else MaterialTheme.colorScheme.primaryContainer
                                 } else {
                                     if (LocalLiquidGlass.current) MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.70f)
                                     else MaterialTheme.colorScheme.surfaceContainerHighest
                                 },
-                                contentColor = if (verifiedNext) MaterialTheme.colorScheme.onTertiaryContainer
-                                else if (isCurrent) MaterialTheme.colorScheme.onPrimaryContainer
+                                contentColor = if (isCurrent) MaterialTheme.colorScheme.onPrimaryContainer
                                 else MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.fillMaxWidth().then(if (inNeuralGroup) Modifier.border(
-                                    if (verifiedNext) 2.dp else 1.dp,
-                                    MaterialTheme.colorScheme.primary.copy(alpha = if (verifiedNext) 0.95f else 0.25f), itemShape,
-                                ) else Modifier),
+                                modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Row(
                                     Modifier.fillMaxWidth().padding(9.dp),
@@ -792,20 +711,6 @@ internal fun QueuePanel(
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
-                                        if (verifiedNext) {
-                                            val label = "NEXT · Highest priority"
-                                            val moved = originalPosition?.let { it - (index + 1) } ?: 0
-                                            val movement = if (neuralQueue.committed && moved != 0) " · ${if (moved > 0) "↑" else "↓"}${kotlin.math.abs(moved)} from #$originalPosition" else ""
-                                            Text(label + movement, style = MaterialTheme.typography.labelSmall,
-                                                color = if (verifiedNext) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.primary,
-                                                fontWeight = if (verifiedNext) FontWeight.Bold else FontWeight.Medium)
-                                            val outgoing = neuralQueue.outgoingBpm
-                                            val incoming = neuralQueue.selectedBpm
-                                            Text(if (outgoing != null && incoming != null)
-                                                "${"%.2f".format(incoming)} BPM · Δ ${"%.2f".format(kotlin.math.abs(outgoing - incoming))} BPM"
-                                                else "BPM unavailable", style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onTertiaryContainer)
-                                        }
                                     }
                                     IconButton(
                                         onClick = { menuIndex = currentQueueKeys.indexOf(stableKey).takeIf { it >= 0 } ?: currentIndex },
@@ -888,7 +793,6 @@ internal fun QueuePanel(
                             }
                         }
                     )
-                    }
                 }
             }
             item { Spacer(Modifier.height(12.dp)) }

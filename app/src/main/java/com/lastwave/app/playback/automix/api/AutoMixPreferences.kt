@@ -30,6 +30,7 @@ data class AutoMixSettings(
     val spectralFilterSweepsEnabled: Boolean = true,
     val thermalProfile: ThermalProfile = ThermalProfile.BALANCED,
     val fusionEnabled: Boolean = false,
+    val fusionGeneratedBeats: Boolean = true,
 ) {
     val transitionsEnabled: Boolean get() = autoMixEnabled || fusionEnabled
 }
@@ -42,6 +43,7 @@ class AutoMixPreferences @Inject constructor(
 ) {
     private object Keys {
         val FUSION = booleanPreferencesKey("fusion_v2_enabled")
+        val GENERATED_BEATS = booleanPreferencesKey("neuralfuse_generated_beats")
         val RETIRED_NEURAL = booleanPreferencesKey("neuralmix_enabled")
         val ENABLED = booleanPreferencesKey("automix_enabled")
         val LEGACY_ENABLED = booleanPreferencesKey("harmonic_flow_enabled")
@@ -66,6 +68,7 @@ class AutoMixPreferences @Inject constructor(
         AutoMixSettings(
             autoMixEnabled = isEnabled && !fusion && prefs[Keys.RETIRED_NEURAL] != true,
             fusionEnabled = fusion,
+            fusionGeneratedBeats = prefs[Keys.GENERATED_BEATS] ?: true,
             durationMode = mode,
             targetDurationSeconds = (prefs[Keys.TARGET_SECONDS] ?: 12).coerceIn(12, 30),
             spectralFilterSweepsEnabled = prefs[Keys.SPECTRAL_SWEEPS] ?: true,
@@ -91,6 +94,10 @@ class AutoMixPreferences @Inject constructor(
                 it[Keys.LEGACY_ENABLED] = false
             }
         }
+    }
+
+    suspend fun setFusionGeneratedBeats(enabled: Boolean) {
+        context.autoMixDataStore.edit { it[Keys.GENERATED_BEATS] = enabled }
     }
 
     suspend fun disableTransitions() {

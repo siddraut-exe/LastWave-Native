@@ -36,7 +36,7 @@ internal fun FusionStudio(telemetry: DeckBlendTelemetry, preview: AutoMixWavefor
     val live = telemetry.phase == BlendPhase.BLENDING
     val complete = telemetry.phase == BlendPhase.MIX_COMPLETED
     val name = when {
-        telemetry.rhythmRendered && live -> "Rhythm Bridge · PCM overlay"
+        telemetry.rhythmActive && live -> telemetry.rhythmKind ?: "Rhythm · PCM rendered"
         telemetry.beatSyncLost -> "Sync lost · fade continues"
         view.echoDelayUs != null -> "Echo Out"
         view.style == TransitionStyle.HARMONIC_BEATMIX -> "Beat-aware blend"
@@ -55,21 +55,37 @@ internal fun FusionStudio(telemetry: DeckBlendTelemetry, preview: AutoMixWavefor
                         FusionCover(view.incoming, "Incoming", telemetry.incomingGain, To, Modifier.weight(1f))
                     }
                     FusionWaveform(view, progress)
+                    if (telemetry.rhythmRendered || telemetry.rhythmPrepared) {
+                        Text(telemetry.rhythmKind ?: "Rhythm", color = Color(0xFFDFBA76), style = MaterialTheme.typography.labelMedium)
+                        if (telemetry.rhythmPeaks.isNotEmpty()) {
+                            Canvas(Modifier.fillMaxWidth().height(38.dp)) {
+                                val n=telemetry.rhythmPeaks.size
+                                telemetry.rhythmPeaks.forEachIndexed { index, peak ->
+                                    val x=size.width*(index+.5f)/n
+                                    val h=(peak/1000f).coerceIn(0f,1f)*size.height/2
+                                    drawLine(Color(0xFFDFBA76),Offset(x,size.height/2-h),Offset(x,size.height/2+h),
+                                        strokeWidth=(size.width/n*.7f).coerceAtLeast(1f))
+                                }
+                            }
+                            Text("Measured rhythm peaks · accent window", color = StudioContent, style = MaterialTheme.typography.labelSmall)
+                        } else FusionBar(0f, Color(0xFFDFBA76))
+                        Text("Rendered overlay peak · ${"%.1f".format(telemetry.rhythmPeak*100)}% (before deck gain)", color = StudioContent, style = MaterialTheme.typography.labelSmall)
+                    }
                     FusionBar(progress, From)
                     Text("${(progress * view.overlapMs / 1000).toInt()} / ${view.overlapMs / 1000} s", color = StudioContent)
                     Text("Transition sequence", color = StudioContent, style = MaterialTheme.typography.titleSmall)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         for ((label, enabled) in listOf("Prep" to true, "Sync" to (view.downbeatMs != null && !telemetry.beatSyncLost),
-                            (if (view.echoDelayUs != null) "Echo" else "Bass") to ((view.bassSwapAtMs != null || view.echoDelayUs != null) && (!live || telemetry.effectsAvailable)), "Fade" to true)) {
+                            (if (view.echoDelayUs != null) "Echo" else "Bass") to ((view.bassSwapAtMs != null || view.echoDelayUs != null) && (!live || telemetry.effectsAvailable)), "Beat" to telemetry.rhythmActive, "Fade" to true)) {
                             Box(Modifier.weight(1f).clip(RoundedCornerShape(10.dp)).background(Panel).padding(8.dp), contentAlignment = Alignment.Center) {
                                 Text(label, color = if (enabled) From else StudioContent.copy(alpha = .4f), style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
                     Text(when {
-                        telemetry.rhythmRendered -> "Rhythm Bridge · source PCM rendered"
+                        telemetry.rhythmRendered -> telemetry.rhythmStatus ?: "Rhythm PCM rendered"
                         telemetry.rhythmPrepared -> "Rhythm loop prepared; awaiting execution"
-                        else -> "Rhythm Bridge requires an eligible percussion-rich loop and compatible timing"
+                        else -> telemetry.rhythmStatus ?: "Waiting for rhythm analysis"
                     }, color = StudioContent.copy(alpha = .75f), style = MaterialTheme.typography.bodySmall)
                     telemetry.continuityStatus?.let { Text(it, color = From, style = MaterialTheme.typography.labelMedium) }
                 }
@@ -84,9 +100,9 @@ internal fun FusionStudio(telemetry: DeckBlendTelemetry, preview: AutoMixWavefor
                     JourneyLine("Gain handover", "${view.overlapMs / 1000.0}s planned overlap", complete)
                     JourneyLine("Restore", "Return normal playback parameters", false)
                     JourneyLine("Rhythm Bridge", when {
-                        telemetry.rhythmRendered -> "PCM overlay rendered on incoming deck"
+                        telemetry.rhythmRendered -> telemetry.rhythmStatus ?: "PCM overlay rendered"
                         telemetry.rhythmPrepared -> "Prepared; not yet confirmed rendered"
-                        else -> "No verified loop or processed route"
+                        else -> telemetry.rhythmStatus ?: "Waiting for rhythm analysis"
                     }, complete && telemetry.rhythmRendered)
                     telemetry.outgoingAnalysis?.let { Text("Outgoing: $it", color = StudioContent.copy(alpha=.75f)) }
                     telemetry.incomingAnalysis?.let { Text("Incoming: $it", color = StudioContent.copy(alpha=.75f)) }
@@ -108,6 +124,7 @@ internal fun FusionStudio(telemetry: DeckBlendTelemetry, preview: AutoMixWavefor
                     }
                     telemetry.continuityStatus?.let { Text(it, color = From, style = MaterialTheme.typography.labelSmall) }
                     Text("BPM ${view.outgoing.bpm?.let { "%.1f".format(it) } ?: "Unavailable"} → ${view.incoming.bpm?.let { "%.1f".format(it) } ?: "Unavailable"}", color = StudioContent)
+                    telemetry.rhythmStatus?.let { Text(it, color = Color(0xFFDFBA76), style = MaterialTheme.typography.labelMedium) }
                     AutoMixDeckView(view, head, Modifier.fillMaxWidth().height(340.dp), status, preview.outgoingStatus, preview.incomingStatus)
                 }
             }

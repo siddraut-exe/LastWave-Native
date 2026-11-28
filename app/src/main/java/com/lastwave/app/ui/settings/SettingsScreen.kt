@@ -926,6 +926,21 @@ fun SettingsScreen(
                                 isHighlighted = highlightedSettingId == "audio.neuralfuse",
                             )
                         }
+                        if (hfSettings.fusionEnabled) {
+                            add { position ->
+                                SettingsToggleCard(
+                                    icon = QualityGlyphs.AutoMix,
+                                    iconContainer = MaterialTheme.colorScheme.primaryContainer,
+                                    iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    title = "Additional percussion",
+                                    subtitle = "Allow NeuralFuse to add original synthesized beats when source loops are unsuitable",
+                                    checked = hfSettings.fusionGeneratedBeats,
+                                    onCheckedChange = viewModel::setFusionGeneratedBeats,
+                                    enabled = !misc.isBitPerfectEnabled,
+                                    position = position,
+                                )
+                            }
+                        }
                         if (hfSettings.autoMixEnabled) {
                             add { position ->
                                 AutoMixControlsCard(

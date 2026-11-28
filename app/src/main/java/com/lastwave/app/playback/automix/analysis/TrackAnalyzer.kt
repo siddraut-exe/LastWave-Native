@@ -142,6 +142,72 @@ object TrackAnalyzer {
         )
     }
 
+    /** Fusion-only local timing. It cannot replace a whole-window grid in the legacy planner. */
+    internal fun localRhythm(pcm: FloatArray, sampleRate: Int, startMs: Double,
+                             outgoing: Boolean): List<com.lastwave.app.playback.neuralfuse.RhythmEvidence> {
+        if (sampleRate !in 8000..48000 || pcm.size < sampleRate * 10) return emptyList()
+        val size = minOf(pcm.size, sampleRate * 20)
+        val offsets = if (outgoing) listOf(pcm.size-size, maxOf(0,pcm.size-size-sampleRate*8))
+            else listOf(0, minOf(pcm.size-size,sampleRate*6))
+        return offsets.distinct().mapNotNull { offset ->
+            val local = onsetFrames(pcm.copyOfRange(offset,offset+size), sampleRate)
+            val fps = sampleRate.toDouble()/HOP
+            val broad = fitGrid(local,fps)
+            // When broadband vocals obscure the rhythmic onsets, fit the kick-energy
+            // novelty separately. Still require a stable, high-confidence grid.
+            val kick = if (broad == null || broad.confidence < .60)
+                fitGrid(Onsets(local.bassNovelty,local.bassNovelty,local.rmsDb,local.bandEnergy),fps)
+                    ?.takeIf { it.confidence >= .75 } else null
+            val fit = if (broad != null && broad.confidence >= .60) broad else kick ?: return@mapNotNull null
+            val start = startMs+offset*1000.0/sampleRate
+            val grid = BeatGrid(fit.bpm.toFloat(),start+(fit.downbeatFrame*HOP+ONSET_FFT*7/8)*1000.0/sampleRate,
+                fit.confidence.toFloat(),fit.barConfidence.toFloat())
+            if (grid.confidence < .60f || grid.bpm !in 70f..180f ||
+                !rhythmPulseVerified(pcm,sampleRate,startMs,grid,offset,offset+size)) null else
+                com.lastwave.app.playback.neuralfuse.RhythmEvidence(grid,start.toLong(),(start+size*1000.0/sampleRate).toLong())
+        }
+    }
+
+    /** Reject spectral-flux periodicity from a steady tone. Require repeated audible
+     * within-beat modulation of broadband or kick-band energy, not just a tempo number.
+     * This is an additional Fusion rhythm guard; it does not change original AutoMix. */
+    internal fun rhythmPulseVerified(pcm: FloatArray, rate: Int, startMs: Double, grid: BeatGrid,
+                                     from: Int = 0, until: Int = pcm.size): Boolean {
+        if (rate !in 8000..48000 || grid.bpm !in 70f..180f || !grid.downbeatMs.isFinite() ||
+            from < 0 || until > pcm.size || until <= from) return false
+        val begin = startMs + from*1000.0/rate
+        var at = grid.downbeatMs + ceil((begin-grid.downbeatMs)/grid.beatMs)*grid.beatMs
+        val end = startMs+until*1000.0/rate
+        var audible = 0; var pulsed = 0
+        val alpha = 1-kotlin.math.exp(-2*PI*180/rate)
+        var low = 0.0
+        while (at+grid.beatMs <= end) {
+            val first = ((at-startMs)*rate/1000).roundToInt()
+            val last = ((at+grid.beatMs-startMs)*rate/1000).roundToInt()
+            if (first >= from && last <= until && last-first >= 80) {
+                var maxAll=0.0; var minAll=Double.POSITIVE_INFINITY
+                var maxLow=0.0; var minLow=Double.POSITIVE_INFINITY
+                for (slot in 0 until 8) {
+                    val lo=first+(last-first)*slot/8; val hi=first+(last-first)*(slot+1)/8
+                    var e=0.0; var b=0.0
+                    for (i in lo until hi) {
+                        val x=pcm[i].toDouble(); low += alpha*(x-low); e+=x*x; b+=low*low
+                    }
+                    val all=e/(hi-lo); val bass=b/(hi-lo)
+                    maxAll=maxOf(maxAll,all);minAll=minOf(minAll,all)
+                    maxLow=maxOf(maxLow,bass);minLow=minOf(minLow,bass)
+                }
+                if (maxAll>=.00005) {
+                    audible++
+                    if (maxAll/(minAll+1e-9)>=1.8 ||
+                        (maxLow>=.00002 && maxLow/(minLow+1e-9)>=2.0)) pulsed++
+                }
+            }
+            at+=grid.beatMs
+        }
+        return audible>=8 && pulsed>=5 && pulsed.toDouble()/audible>=.45
+    }
+
     private class Onsets(
         val novelty: FloatArray,
         val bassNovelty: FloatArray,

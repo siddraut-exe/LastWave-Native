@@ -813,6 +813,10 @@ class SettingsViewModel @Inject constructor(
         autoMixPreferences.setFusionEnabled(enabled)
     }
 
+    fun setFusionGeneratedBeats(enabled: Boolean) = launchSettingsAction("update NeuralFuse percussion") {
+        autoMixPreferences.setFusionGeneratedBeats(enabled)
+    }
+
     fun setAutoMixDurationMode(mode: com.lastwave.app.playback.automix.api.TransitionDurationMode) =
         launchSettingsAction("update automix mode") {
             autoMixPreferences.setDurationMode(mode)

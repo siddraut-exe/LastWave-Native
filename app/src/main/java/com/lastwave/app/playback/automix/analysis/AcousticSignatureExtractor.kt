@@ -14,6 +14,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import kotlin.math.roundToInt
+import com.lastwave.app.playback.neuralfuse.RhythmEvidence
+import com.lastwave.app.playback.neuralfuse.RhythmLoop
+import com.lastwave.app.playback.neuralfuse.RhythmLoopFinder
+import com.lastwave.app.playback.neuralfuse.RhythmPercussion
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import javax.inject.Inject
@@ -52,6 +56,11 @@ class AcousticSignatureExtractor @Inject constructor(
         val candidates = ConcurrentHashMap<String, com.lastwave.app.playback.neuralfuse.LoopCandidate>()
         val loops = ConcurrentHashMap<String, com.lastwave.app.playback.neuralfuse.RhythmLoop>()
         val loopRequested = ConcurrentHashMap.newKeySet<String>()
+        val rhythm = ConcurrentHashMap<String, List<RhythmEvidence>>()
+        val generated = ConcurrentHashMap<Pair<String,Float>,RhythmLoop>()
+        val transient = ConcurrentHashMap<String, Pair<RhythmLoop, Double>>()
+        val loopTempo = ConcurrentHashMap<String, Double>()
+        val loopStatus = ConcurrentHashMap<String, String>()
         val lyricJobs = ConcurrentHashMap<String, kotlinx.coroutines.Job>()
     }
     @Volatile private var fusion = FusionGeneration()
@@ -65,14 +74,23 @@ class AcousticSignatureExtractor @Inject constructor(
     }
     fun fusionSignature(key: String): AcousticSignature? = fusion.results[key]
     fun fusionLoop(key: String): com.lastwave.app.playback.neuralfuse.RhythmLoop? = fusion.loops[key]
+    internal fun fusionRhythm(key: String, start: Long, end: Long): RhythmEvidence? =
+        fusion.rhythm[key]?.filter { it.covers(start,end) }?.maxByOrNull { it.grid.confidence }
+    internal fun fusionGenerated(key: String, grid: BeatGrid): RhythmLoop? = fusion.generated[key to grid.bpm]
+    internal fun fusionTransient(key: String): Pair<RhythmLoop,Double>? = fusion.transient[key]
+    internal fun fusionLoopTempo(key: String): Double? = fusion.loopTempo[key]
+    internal fun fusionLoopStatus(key: String): String = fusion.loopStatus[key] ?: "No source loop candidate"
     fun requestFusionLoop(key: String, input: AnalysisInput) {
         val state = fusion
         val candidate = state.candidates[key] ?: return
         // Only loop when timed lyrics affirm that no line intersects this interval.
         val signature = state.results[key] ?: return
-        if (signature.hasVocalsBetween(candidate.startMs.toLong(), (candidate.startMs + candidate.lengthMs).toLong()) != false) return
+        if (signature.hasVocalsBetween(candidate.startMs.toLong(), (candidate.startMs + candidate.lengthMs).toLong()) != false) {
+            state.loopStatus[key] = "Source loop lacks verified vocal-safe interval"; return
+        }
         if (!state.loopRequested.add(key)) return
         val jobKey = "$key:loop"
+        state.loopStatus[key] = "Decoding source loop"
         val job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             try {
                 val loop = withTimeoutOrNull(12_000L) {
@@ -88,9 +106,11 @@ class AcousticSignatureExtractor @Inject constructor(
                         com.lastwave.app.playback.neuralfuse.RhythmLoop.create(raw.pcm.copyOfRange(offset, offset+frames*2), raw.sampleRate, frames)
                     }
                 }
-                if (loop != null && fusion === state) state.loops[key] = loop
+                if (loop != null && fusion === state) { state.loops[key] = loop; state.loopStatus[key] = "Source loop ready" }
+                else state.loopStatus[key] = "Source loop decode or range validation failed"
             } catch (error: Exception) {
                 if (error is kotlinx.coroutines.CancellationException) throw error
+                state.loopStatus[key] = "Source loop decode failed"
                 Log.w(TAG, "NeuralFuse rhythm decode failed: ${error.javaClass.simpleName}")
             } finally { state.jobs.remove(jobKey) }
         }
@@ -132,8 +152,30 @@ class AcousticSignatureExtractor @Inject constructor(
                         state.status[key] = "Analyzing musical features"
                         val analyzed = TrackAnalyzer.analyze(pcm.pcm, pcm.sampleRate, pcm.startMs)
                         val window = if (fullEdge) analyzed else analyzed.copy(grid = null, phrases = emptyList())
-                        if (outgoing && fullEdge) window.grid?.let { grid ->
-                            com.lastwave.app.playback.neuralfuse.RhythmLoopFinder.find(pcm.pcm, pcm.sampleRate, pcm.startMs, grid)?.let { state.candidates[key] = it }
+                        // Keep local rhythm independent from full-edge beat-lock eligibility.
+                        val verifiedGrid = window.grid?.takeIf { it.confidence >= .60f &&
+                            TrackAnalyzer.rhythmPulseVerified(pcm.pcm,pcm.sampleRate,pcm.startMs,it) }
+                        val evidence = if (verifiedGrid != null)
+                            listOf(RhythmEvidence(verifiedGrid, pcm.startMs.toLong(), end.toLong()))
+                        else TrackAnalyzer.localRhythm(pcm.pcm,pcm.sampleRate,pcm.startMs,outgoing)
+                        if (evidence.isNotEmpty()) {
+                            // Synthesize off the playback main thread, before publishing evidence.
+                            for (ev in evidence) RhythmPercussion.generate(ev.grid.beatMs)?.let { state.generated[key to ev.grid.bpm] = it }
+                            state.rhythm.compute(key) { _, old -> (old.orEmpty()+evidence).distinctBy { it.startMs to it.endMs }.takeLast(4) }
+                            if (outgoing) {
+                                for (ev in evidence.sortedByDescending { it.grid.confidence }) {
+                                    // Do not use a locally fitted grid outside its actual evidence range.
+                                    val lo = ((ev.startMs-pcm.startMs)*pcm.sampleRate/1000).roundToInt().coerceIn(0,pcm.pcm.size)
+                                    val hi = ((ev.endMs-pcm.startMs)*pcm.sampleRate/1000).roundToInt().coerceIn(lo,pcm.pcm.size)
+                                    val slice = pcm.pcm.copyOfRange(lo,hi)
+                                    val sliceStart = pcm.startMs+lo*1000.0/pcm.sampleRate
+                                    val grid = ev.grid
+                                    if (key !in state.transient) RhythmLoopFinder.transient(slice,pcm.sampleRate,sliceStart,grid)?.let { state.transient[key] = it to grid.beatMs }
+                                    if (key !in state.loopRequested && key !in state.candidates) RhythmLoopFinder.find(slice,pcm.sampleRate,sliceStart,grid)?.let {
+                                        state.candidates[key] = it; state.loopTempo[key] = grid.beatMs
+                                    }
+                                }
+                            }
                         }
                         AcousticSignature(key = key, durationMs = duration,
                             intro = if (outgoing) null else window,

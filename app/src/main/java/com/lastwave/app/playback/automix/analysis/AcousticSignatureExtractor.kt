@@ -170,8 +170,8 @@ class AcousticSignatureExtractor @Inject constructor(
                                     val slice = pcm.pcm.copyOfRange(lo,hi)
                                     val sliceStart = pcm.startMs+lo*1000.0/pcm.sampleRate
                                     val grid = ev.grid
-                                    if (key !in state.transient) RhythmLoopFinder.transient(slice,pcm.sampleRate,sliceStart,grid)?.let { state.transient[key] = it to grid.beatMs }
-                                    if (key !in state.loopRequested && key !in state.candidates) RhythmLoopFinder.find(slice,pcm.sampleRate,sliceStart,grid)?.let {
+                                    if (!state.transient.containsKey(key)) RhythmLoopFinder.transient(slice,pcm.sampleRate,sliceStart,grid)?.let { state.transient[key] = it to grid.beatMs }
+                                    if (!state.loopRequested.contains(key) && !state.candidates.containsKey(key)) RhythmLoopFinder.find(slice,pcm.sampleRate,sliceStart,grid)?.let {
                                         state.candidates[key] = it; state.loopTempo[key] = grid.beatMs
                                     }
                                 }

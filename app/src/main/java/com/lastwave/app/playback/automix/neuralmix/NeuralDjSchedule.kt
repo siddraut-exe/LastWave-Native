@@ -4,14 +4,21 @@ package com.lastwave.app.playback.automix.neuralmix
 object NeuralDjSchedule {
     const val LOCK_REMAINING_MS = 45_000L
     fun lockRemaining(durationMs: Long): Long = (durationMs / 5).coerceIn(8_000L, LOCK_REMAINING_MS)
-    private fun prepareAt(durationMs: Long): Long = minOf(durationMs / 4, 20_000L)
     fun canStart(positionMs: Long, durationMs: Long): Boolean = canCommit(positionMs, durationMs)
     fun canPrepare(positionMs: Long, durationMs: Long): Boolean =
-        durationMs > 0 && positionMs >= prepareAt(durationMs) && durationMs - positionMs > lockRemaining(durationMs) + 1_000L
+        durationMs > 0 && positionMs >= 0L && durationMs - positionMs > lockRemaining(durationMs) + 5_000L
     fun canContinue(positionMs: Long, durationMs: Long): Boolean =
         durationMs > 0 && positionMs in 0 until durationMs && durationMs - positionMs > lockRemaining(durationMs)
     fun canCommit(positionMs: Long, durationMs: Long): Boolean =
-        canContinue(positionMs, durationMs) && positionMs >= minOf(durationMs / 2, durationMs - lockRemaining(durationMs) - 2_000L).coerceAtLeast(0L)
+        canContinue(positionMs, durationMs)
+
+    // Base quality controls the normal work budget; extend only while no strong
+    // executable match has been found. These are upper bounds, not rejection gates.
+    fun adaptiveLimit(base: Int): Int = when (base) { 3 -> 5; 5 -> 10; 8 -> 16; else -> base.coerceAtLeast(0) }
+    fun strongMatch(score: CompatibilityScore?): Boolean = score != null &&
+        score.score.isFinite() && score.score >= 95.0 && score.coverage >= 0.999
+    fun scanBudget(positionMs: Long, durationMs: Long): Long =
+        (durationMs - positionMs - lockRemaining(durationMs) - 5_000L).coerceIn(0L, 120_000L)
 
     fun rank(score: CompatibilityScore?): Double? = score?.score?.takeIf { it.isFinite() }
     fun winner(scores: List<Double?>): Int? = NeuralQueueOptimizer.prioritize(scores).firstOrNull()

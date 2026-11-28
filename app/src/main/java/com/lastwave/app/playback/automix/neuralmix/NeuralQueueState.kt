@@ -9,7 +9,7 @@ data class NeuralQueueState(
     val originalPositions: Map<String, Int> = emptyMap(),
     val priorityKeys: List<String> = emptyList(),
     val committed: Boolean = false,
-    val previewDepth: Int = 3,
+    val previewDepth: Int = 1,
     val scores: Map<String, CompatibilityScore> = emptyMap(),
     val bassTies: Map<String, Double> = emptyMap(),
 )

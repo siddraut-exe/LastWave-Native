@@ -5,15 +5,27 @@ import org.junit.Test
 
 class NeuralDjScheduleTest {
     @Test fun seeksUseMediaPositionAndDeadline() {
-        assertFalse(NeuralDjSchedule.canPrepare(10_000, 240_000))
+        assertTrue(NeuralDjSchedule.canPrepare(0, 240_000))
+        assertTrue(NeuralDjSchedule.canPrepare(10_000, 240_000))
         assertTrue(NeuralDjSchedule.canPrepare(84_000, 240_000))
         assertTrue(NeuralDjSchedule.canContinue(84_000, 240_000))
-        assertFalse(NeuralDjSchedule.canCommit(119_999, 240_000))
+        assertTrue(NeuralDjSchedule.canCommit(119_999, 240_000))
+        assertTrue(NeuralDjSchedule.canCommit(0, 240_000))
         assertTrue(NeuralDjSchedule.canCommit(120_000, 240_000))
         assertFalse(NeuralDjSchedule.canCommit(225_000, 240_000))
         assertTrue(NeuralDjSchedule.canPrepare(15_000, 60_000))
         assertTrue(NeuralDjSchedule.canCommit(30_000, 60_000))
         assertFalse(NeuralDjSchedule.canPrepare(0, -1))
+    }
+    @Test fun adaptiveSearchIsBoundedAndNeedsCompleteEvidence() {
+        assertEquals(5, NeuralDjSchedule.adaptiveLimit(3))
+        assertEquals(10, NeuralDjSchedule.adaptiveLimit(5))
+        assertEquals(16, NeuralDjSchedule.adaptiveLimit(8))
+        assertEquals(120_000L, NeuralDjSchedule.scanBudget(0, 240_000))
+        assertEquals(0L, NeuralDjSchedule.scanBudget(230_000, 240_000))
+        assertFalse(NeuralDjSchedule.strongMatch(CompatibilityScore(96.0, 0.8, emptyMap())))
+        assertFalse(NeuralDjSchedule.strongMatch(CompatibilityScore(86.0, 1.0, emptyMap())))
+        assertTrue(NeuralDjSchedule.strongMatch(CompatibilityScore(96.0, 1.0, emptyMap())))
     }
     @Test fun lowScoreStillWinsAndZeroIsMeasured() {
         assertEquals(1, NeuralDjSchedule.winner(listOf(22.0, 24.0, 22.0)))

@@ -38,9 +38,14 @@ object SignatureCompatibility {
         val aCue = ga.downbeatAtOrAfter(aStart)
         val bCue = gb.downbeatAtOrAfter(maxOf(b.startMs, b.audibleStartMs).toDouble())
         val bEnd = minOf(b.endMs, b.audibleEndMs).toDouble()
-        val firstSection = b.phrases.firstOrNull { it.ms > bCue && it.shiftDb > 0 }?.ms?.toDouble() ?: bEnd
-        val inBeats = floor((minOf(bEnd, firstSection) - bCue) / gb.beatMs)
-        val outBeats = floor((aEnd - aCue) / ga.beatMs)
+        // Marks compare groups of bars, not individual beats. Only a substantial
+        // rise after at least a full bar is treated as an intro boundary; align
+        // it to the actual bar grid. Small changes are not evidence of a drop.
+        val firstSection = b.phrases.asSequence()
+            .filter { it.ms >= bCue + gb.barMs - 1.0 && it.shiftDb.isFinite() && it.shiftDb >= 3f }
+            .map { gb.downbeatAtOrBefore(it.ms + 1.0) }.filter { it > bCue }.minOrNull() ?: bEnd
+        val inBeats = floor((minOf(bEnd, firstSection) - bCue) / gb.beatMs + 1e-6)
+        val outBeats = floor((aEnd - aCue) / ga.beatMs + 1e-6)
         val beats = minOf(inBeats, outBeats)
         val phrase = when {
             beats >= 32 -> 1.0

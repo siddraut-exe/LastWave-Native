@@ -141,6 +141,7 @@ class TransitionPlannerTest {
         val weak = inc.copy(intro = inc.intro!!.copy(grid = inc.intro.grid!!.copy(confidence = 0.4f)))
         val fallback = plan(out, weak, settings) as MixPlan
         assertFalse(fallback.beatLocked)
+        assertTrue(requireNotNull(fallback.neuralReason).contains("Incoming beat confidence"))
         assertEquals(100.0, requireNotNull(fallback.neuralScore).score, 1e-9)
         val far = inc.copy(intro = inc.intro.copy(grid = inc.intro.grid!!.copy(bpm = 170f)))
         assertEquals(MixShape.ECHO_OUT, (plan(out, far, settings) as MixPlan).shape)
@@ -153,6 +154,31 @@ class TransitionPlannerTest {
         val decision = plan(out, inc, AutoMixSettings(neuralMixEnabled = true)) as MixPlan
         assertTrue(decision.beatLocked)
         assertTrue(requireNotNull(decision.bars) <= 2)
+    }
+
+    @Test
+    fun neuralMixLimitsOverlapToActualAudibleIntroAndOutro() {
+        val out = outSig(beatOutro.copy(camelotKey = "8A", keyConfidence = 0.9f))
+        val inc = inSig(beatIntro.copy(audibleEndMs = 9_000L, camelotKey = "8A", keyConfidence = 0.9f))
+        val decision = plan(out, inc, AutoMixSettings(neuralMixEnabled = true)) as MixPlan
+        assertTrue(decision.beatLocked)
+        assertTrue(decision.cueInMs + decision.overlapMs * decision.tempoRatio <= 9_001.0)
+        assertTrue(decision.endOutMs <= 197_000L)
+        assertTrue(requireNotNull(decision.bars) <= 4)
+    }
+
+    @Test
+    fun neuralMixFindsLaterCueRatherThanReusingMissedCue() {
+        val out = outSig(beatOutro.copy(camelotKey = "8A", keyConfidence = 0.9f))
+        val inc = inSig(beatIntro.copy(camelotKey = "8A", keyConfidence = 0.9f))
+        val settings = AutoMixSettings(neuralMixEnabled = true)
+        val late = TransitionPlanner.plan(PlanInput(track("a"), track("b"), outDuration, inDuration,
+            out, inc, settings, 1f, 1f, earliestOutCueMs = 192_000L)) as MixPlan
+        assertTrue(late.beatLocked)
+        assertTrue(late.cueOutMs >= 192_000L)
+        val expired = TransitionPlanner.plan(PlanInput(track("a"), track("b"), outDuration, inDuration,
+            out, inc, settings, 1f, 1f, earliestOutCueMs = 197_000L)) as MixPlan
+        assertFalse(expired.beatLocked)
     }
 
     @Test

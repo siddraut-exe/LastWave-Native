@@ -2771,9 +2771,9 @@ fun SettingsScreen(
                 if (showNeuralQuality) {
                     com.lastwave.app.playback.automix.api.ThermalProfile.entries.forEach { profile ->
                         val (name, description) = when (profile) {
-                            com.lastwave.app.playback.automix.api.ThermalProfile.ECO -> "Efficient" to "Compare up to 50 queued tracks using available cached analysis; freshly analyze up to 3."
-                            com.lastwave.app.playback.automix.api.ThermalProfile.BALANCED -> "Balanced" to "Compare up to 100 queued tracks using available cached analysis; freshly analyze up to 5."
-                            com.lastwave.app.playback.automix.api.ThermalProfile.PERFORMANCE -> "Maximum" to "Compare up to 200 queued tracks using available cached analysis; freshly analyze up to 8."
+                            com.lastwave.app.playback.automix.api.ThermalProfile.ECO -> "Efficient" to "Check up to 50 queued tracks; up to 5 fresh attempts when no strong mix is ready."
+                            com.lastwave.app.playback.automix.api.ThermalProfile.BALANCED -> "Balanced" to "Check up to 100 queued tracks; up to 10 fresh attempts within the available time."
+                            com.lastwave.app.playback.automix.api.ThermalProfile.PERFORMANCE -> "Maximum" to "Check up to 200 queued tracks; up to 16 fresh attempts within the available time."
                         }
                         Row(
                             modifier = Modifier.fillMaxWidth().clickable { viewModel.setNeuralQuality(profile) }.padding(vertical = 8.dp),
@@ -2788,18 +2788,10 @@ fun SettingsScreen(
                     }
                     TextButton(onClick = { showNeuralQuality = false }) { Text("Back to NeuralMix") }
                 } else {
-                    NeuralMixSheetToggle("Intelligent DJ", "Prepare candidates early, then rank by tempo (40), harmony (40), phrasing (20). Bass breaks genuine ties only. No track is removed for a low score. Applies to the active queue, including playlists; saved playlist order is unchanged. Turn off normal shuffle for NeuralMix ordering.", hfSettings.intelligentDjEnabled, viewModel::setIntelligentDjEnabled)
+                    NeuralMixSheetToggle("Intelligent DJ", "Analyze from playback start, then rank by tempo (40), harmony (40), phrasing (20). Bass breaks genuine ties only. No track is removed for a low score. Applies to the active queue, including playlists; saved playlist order is unchanged. Turn off normal shuffle for NeuralMix ordering.", hfSettings.intelligentDjEnabled, viewModel::setIntelligentDjEnabled)
                     NeuralMixSheetToggle("Optimize all playback queues", "Include search, normal queues and saved playlists. Off limits optimization to automatic radio additions.", hfSettings.neuralAllQueues, viewModel::setNeuralAllQueues)
-                    Text("Priority queue size", style = MaterialTheme.typography.titleMedium)
-                    Text("Number of highest priority upcoming tracks highlighted in the queue. The remaining tracks stay available for subsequent cycles.", style = MaterialTheme.typography.bodySmall)
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                        listOf(3, 5, 8).forEach { count ->
-                            Row(Modifier.clickable { viewModel.setNeuralPriorityTracks(count) }, verticalAlignment = Alignment.CenterVertically) {
-                                RadioButton(selected = hfSettings.neuralPriorityTracks == count, onClick = { viewModel.setNeuralPriorityTracks(count) })
-                                Text(count.toString())
-                            }
-                        }
-                    }
+                    Text("One next track", style = MaterialTheme.typography.titleMedium)
+                    Text("NeuralMix starts analysis as playback begins, promotes only the best measured candidate and prefers a phrase-aligned fade when supported. All other tracks retain their order.", style = MaterialTheme.typography.bodySmall)
                     NeuralMixSheetToggle("Smart bass exchange", "Reduce bass overlap during NeuralMix transitions.", hfSettings.neuralBass, viewModel::setNeuralBass)
                     NeuralMixSheetToggle("Vocal protection", "Use synced lyrics to reduce overlapping vocal lines when available.", hfSettings.neuralVocals, viewModel::setNeuralVocals)
                     SettingsActionCard(

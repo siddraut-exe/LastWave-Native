@@ -50,6 +50,31 @@ class NeuralMixAnalysisTest {
         assertEquals(0.5, SignatureCompatibility.phraseScore(a, short)!!, 1e-9)
         assertNull(SignatureCompatibility.phraseScore(a, short.copy(audibleStartMs = null)))
     }
+    @Test fun weakEnergyMarkDoesNotArtificiallyShortenPhrase() {
+        val a = window(120f)
+        val b = window(120f).copy(phrases = listOf(PhraseMark(4_000, 2.1f)))
+        assertEquals(1.0, SignatureCompatibility.phraseScore(a, b)!!, 1e-9)
+        val strong = b.copy(phrases = listOf(PhraseMark(8_000, 5f)))
+        assertEquals(0.9, SignatureCompatibility.phraseScore(a, strong)!!, 1e-9)
+    }
+    @Test fun precisionNeverReplacesReliableGridWithWeakEstimate() {
+        val reliable = BeatGrid(120f, 0.0, 0.85f, 0.2f)
+        assertTrue(NeuralPrecision.needsRefinement(reliable))
+        assertFalse(NeuralPrecision.improves(reliable, reliable.copy(confidence = 0.5f, barConfidence = 0.9f)))
+        assertTrue(NeuralPrecision.improves(reliable, reliable.copy(barConfidence = 0.8f)))
+        assertTrue(NeuralPrecision.improves(null, reliable))
+        assertFalse(NeuralPrecision.needsRefinement(reliable.copy(barConfidence = 0.8f)))
+    }
+    @Test fun edgeValidationRejectsTruncatedOrWrongRange() {
+        val intro = window(120f)
+        val outro = window(120f, start = 200_000L)
+        assertTrue(NeuralPrecision.coversEdge(intro, 240_000L, 40_000L, true))
+        assertTrue(NeuralPrecision.coversEdge(outro, 240_000L, 40_000L, false))
+        assertFalse(NeuralPrecision.coversEdge(intro, 240_000L, 40_000L, false))
+        assertFalse(NeuralPrecision.coversEdge(outro.copy(endMs = 220_000L), 240_000L, 40_000L, false))
+        assertFalse(NeuralPrecision.coversEdge(intro, 240_000L, 56_000L, true))
+        assertTrue(NeuralPrecision.coversEdge(intro.copy(endMs = 20_000L), 20_000L, 40_000L, false))
+    }
     @Test fun cueRhythmPrefersAlignedEnvelopes() {
         val bands = List(40) { (if (it % 5 == 0) 200 else 10) shl 16 }
         val aligned = requireNotNull(CueRhythm.compare(bands, 0, 0.0, bands, 0, 0.0, 1.0, 2000.0))

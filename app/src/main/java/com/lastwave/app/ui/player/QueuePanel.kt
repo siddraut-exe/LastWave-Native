@@ -344,8 +344,8 @@ internal fun QueuePanel(
     val neuralKeys = remember(state.queue) { state.queue.map(player::neuralQueueKey) }
     val duplicateNeuralKeys = remember(neuralKeys) { neuralKeys.groupingBy { it }.eachCount().filterValues { it > 1 }.keys }
     val neuralPriorityCount = if (!neuralMode) 0 else if (neuralStateMatches && neuralQueue.committed) {
-        neuralQueue.priorityKeys.zip(neuralKeys.drop(state.currentIndex + 1)).takeWhile { (a, b) -> a == b }.size
-    } else minOf(if (neuralStateMatches) neuralQueue.previewDepth else 3, state.queue.size - state.currentIndex - 1)
+        if (neuralQueue.priorityKeys.firstOrNull() != null && neuralQueue.priorityKeys.firstOrNull() == neuralKeys.getOrNull(state.currentIndex + 1)) 1 else 0
+    } else 0
     val neuralEnd = state.currentIndex + neuralPriorityCount
     val neuralStatus = when {
         state.deckBlendTelemetry.noMixCompleted -> "NeuralMix didn’t mix"
@@ -700,17 +700,17 @@ internal fun QueuePanel(
                                     fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.weight(1f))
                                 if (neuralStateMatches && neuralQueue.total > 0) Text(
-                                    "${neuralQueue.examined}/${neuralQueue.total}",
+                                    "${neuralQueue.examined}/${neuralQueue.total} scored",
                                     style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurface,
                                 )
                             }
                             Text(neuralStatus, style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
                             if (neuralStateMatches && neuralQueue.committed && neuralPriorityCount > 0) Text(
-                                "$neuralPriorityCount ranked upcoming track${if (neuralPriorityCount == 1) "" else "s"} · lower scores retained",
+                                "One selected next track · remaining queue unchanged",
                                 style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary,
-                            ) else if (neuralPriorityCount > 0) Text(
-                                "Candidate preview · order not yet verified",
+                            ) else if (neuralStateMatches && !neuralQueue.committed) Text(
+                                "Selecting the best available next track",
                                 style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
@@ -791,8 +791,8 @@ internal fun QueuePanel(
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
-                                        if (neuralMode && !isCurrent && index > state.currentIndex && (inNeuralGroup || neuralScore != null)) {
-                                            val label = if (verifiedNext) "NEXT · Priority 1" else if (neuralStateMatches && neuralQueue.committed && neuralScore != null) "Priority ${index - state.currentIndex}" else "Candidate"
+                                        if (verifiedNext) {
+                                            val label = "NEXT · Highest priority"
                                             val moved = originalPosition?.let { it - (index + 1) } ?: 0
                                             val movement = if (neuralQueue.committed && moved != 0) " · ${if (moved > 0) "↑" else "↓"}${kotlin.math.abs(moved)}" else ""
                                             Text(label + movement, style = MaterialTheme.typography.labelSmall,

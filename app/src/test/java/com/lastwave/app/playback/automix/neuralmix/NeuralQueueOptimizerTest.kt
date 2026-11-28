@@ -12,6 +12,13 @@ class NeuralQueueOptimizerTest {
         assertEquals(listOf(3, 1, 2, 4, 6, 5), queue)
         assertEquals((1..6).toSet(), queue.toSet())
     }
+    @Test fun singlePromotionPreservesEveryOtherTrackInOrder() {
+        val ranks = NeuralQueueOptimizer.prioritize(listOf(22.0, 18.0, 24.0, null, 23.0))
+        val queue = (1..5).toMutableList()
+        NeuralQueueOptimizer.moves(queue.size, ranks.take(1)).forEach { (from, to) -> queue.add(to, queue.removeAt(from)) }
+        assertEquals(listOf(3, 1, 2, 4, 5), queue)
+        assertTrue(NeuralQueueOptimizer.moves(5, listOf(0)).isEmpty())
+    }
     @Test fun bassCalledOnlyForTies() {
         val calls = mutableListOf<Int>()
         val order = NeuralQueueOptimizer.prioritize(listOf(87.4, 87.4, 72.6, 63.2)) { i -> calls += i; if (i == 1) 0.96 else 0.72 }

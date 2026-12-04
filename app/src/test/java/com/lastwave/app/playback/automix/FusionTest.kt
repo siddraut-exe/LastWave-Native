@@ -96,7 +96,7 @@ class FusionTest {
         val updated=i.copy(outgoingSignature=a.copy(outro=a.outro!!.copy(grid=null,bands=listOf(1,2,3))),
             incomingSignature=b.copy(intro=b.intro!!.copy(grid=null,bands=listOf(1,2,3))))
         val p=FusionPlanner.plan(updated) as MixPlan
-        assertFalse(p.beatLocked); assertEquals(TransitionStyle.SPECTRAL_SWEEP,p.style); assertEquals(8000L,p.overlapMs)
+        assertFalse(p.beatLocked); assertEquals(TransitionStyle.SPECTRAL_SWEEP,p.style); assertEquals(12000L,p.overlapMs)
         val off=FusionPlanner.plan(updated.copy(settings=i.settings.copy(spectralFilterSweepsEnabled=false))) as MixPlan
         assertEquals(TransitionStyle.PERCEPTUAL_FADE,off.style)
     }

@@ -84,10 +84,9 @@ class DualDeckTransportCoordinator @Inject constructor(
         var lastIncomingAdvanceAt = startedAtMs
         var continuityRecovering = false
         var rhythmDeck: RhythmDeck? = null
-        var rhythmChoice: RhythmChoice? = null
-        var rhythmLoop: RhythmLoop? = null
-        var rhythmSourceBeatMs: Double? = null
+        var bridgePlacement: BridgePlacement? = null
         var rhythmRearmed = false
+        var bridgeCancelled: String? = null
         var rhythmEverRendered = false
         var rhythmPeak = 0f
         var rhythmPeaks: List<Int> = emptyList()
@@ -122,6 +121,7 @@ class DualDeckTransportCoordinator @Inject constructor(
         if (fusion) fusionDeckSink?.invoke(deck) else deckSink?.invoke(deck)
 
     private var pairKey: String? = null
+    private var rhythmPreparationReported = false
     private var decision: MixDecision? = null
     private var decisionInputs: String? = null
     private var cuedStandbyFor: String? = null
@@ -145,7 +145,8 @@ class DualDeckTransportCoordinator @Inject constructor(
         scope.launch {
             preferences.settings.collect { latest ->
                 val changed = latest != settings
-                val modeChanged = latest.fusionEnabled != settings.fusionEnabled
+                val modeChanged = latest.fusionEnabled != settings.fusionEnabled ||
+                    latest.fusionGeneratedBeats != settings.fusionGeneratedBeats
                 settings = latest
                 if (!latest.transitionsEnabled || modeChanged) endTransition()
                 else if (changed && session == null) resetPlan()
@@ -224,7 +225,8 @@ class DualDeckTransportCoordinator @Inject constructor(
         if (!settings.fusionEnabled && tick.positionMs < tick.durationMs / 4 && remaining > LOOK_AHEAD_MS) return
 
         if (settings.fusionEnabled) {
-            analysisInput?.invoke(nextItem)?.let { analyzer.requestFusionEdge(inKey, next, it, false, next.durationMs ?: 0L) }
+            // Prepare destination material first, then measure the outgoing ending.
+            analysisInput?.invoke(nextItem)?.let { analyzer.requestFusionEdge(inKey, next, it, false, next.durationMs ?: 0L, settings.fusionGeneratedBeats) }
             analysisInput?.invoke(currentItem)?.let { analyzer.requestFusionEdge(outKey, current, it, true, tick.durationMs) }
         } else {
             requestAnalysis(outKey, current, currentItem)
@@ -261,10 +263,20 @@ class DualDeckTransportCoordinator @Inject constructor(
         publishPlan(next)
         if (settings.fusionEnabled) _telemetry.update { it.copy(outgoingAnalysis = analyzer.fusionStatus(outKey), incomingAnalysis = analyzer.fusionStatus(inKey)) }
 
-        if (settings.fusionEnabled && remaining > 18_000L)
-            analysisInput?.invoke(currentItem)?.let { analyzer.requestFusionLoop(outKey, it) }
+        if (settings.fusionEnabled) {
+            val bridge = analyzer.fusionBridge(inKey)
+            val preparation = when {
+                !settings.fusionGeneratedBeats -> "Neural bridge disabled"
+                bridge != null -> "Incoming source material ready · awaiting transition"
+                else -> "Neural bridge: ${analyzer.fusionStatus(inKey)}"
+            }
+            _telemetry.update { it.copy(rhythmStatus = preparation) }
+            if (!rhythmPreparationReported && bridge != null && settings.fusionGeneratedBeats) {
+                rhythmPreparationReported = true
+                Log.i(TAG, "NeuralFuse incoming bridge prepared: remainingMs=$remaining")
+            }
+        }
         val plan = decision as? MixPlan ?: return
-        if (settings.fusionEnabled) _telemetry.update { it.copy(rhythmStatus = analyzer.fusionLoopStatus(outKey)) }
         val standby = tick.standby ?: return
         val standbyItem = standby.currentMediaItem ?: return
         if (standbyItem.mediaId != nextItem.mediaId) return
@@ -312,32 +324,21 @@ class DualDeckTransportCoordinator @Inject constructor(
                 standby.seekTo(runPlan.cueInMs)
                 return
             }
-            val outEvidence = analyzer.fusionRhythm(outKey, runPlan.cueOutMs, runPlan.endOutMs)
-                ?: analyzer.fusionRhythm(outKey, runPlan.cueOutMs, runPlan.cueOutMs + (runPlan.overlapMs*.55).toLong())
-            val inEnd = runPlan.incomingTimeFor(runPlan.endOutMs)
-            val inEvidence = analyzer.fusionRhythm(inKey, runPlan.cueInMs, inEnd)
-                ?: analyzer.fusionRhythm(inKey, runPlan.cueInMs + ((inEnd-runPlan.cueInMs)*.58).toLong(), inEnd)
+            val outgoingHasRhythm = analyzer.fusionHasRhythmIn(outKey,runPlan.cueOutMs,runPlan.endOutMs) ||
+                outSignature?.outro?.grid?.let { it.confidence >= .60f } == true
             val outValid = outSignature?.let { abs(it.durationMs-tick.durationMs)<=1500L } == true
             val inValid = inSignature?.let { standby.duration > 0 && abs(it.durationMs-standby.duration)<=1500L } == true
-            val source = analyzer.fusionLoop(outKey)
-            val sourceTempo = analyzer.fusionLoopTempo(outKey)
-            val transient = analyzer.fusionTransient(outKey)
-            val sourceSafe = runPlan.vocalSafe && FusionPlanner.rhythmHarmonyAllowed(outSignature?.outro,inSignature?.intro)
-            val safeTiming = !runPlan.beatLocked || abs(standby.currentPosition-from)<=40L
-            val selected = RhythmPolicy.choose(runPlan, outEvidence.takeIf { outValid }, inEvidence.takeIf { inValid },
-                source != null && sourceTempo != null && inEvidence?.grid?.beatMs?.let { abs(it/sourceTempo-1.0)<=.01 } == true,
-                transient != null && outValid && (if (runPlan.beatLocked) inEvidence else outEvidence)?.grid?.beatMs?.let { abs(it/transient.second-1.0)<=.06 } == true,
-                sourceSafe, settings.fusionGeneratedBeats, taps(tick.primary)!=null, taps(standby)!=null, allowMatched = safeTiming)
-            val choice = selected.choice
-            val prepared = choice?.let { chosen -> when (chosen.kind) {
-                RhythmKind.SOURCE -> source
-                RhythmKind.TRANSIENT -> transient?.first
-                RhythmKind.GENERATED -> analyzer.fusionGenerated(if (chosen.deck == RhythmDeck.OUTGOING) outKey else inKey, chosen.grid)
-            } }
-            val tempo = when(choice?.kind) { RhythmKind.SOURCE -> sourceTempo; RhythmKind.TRANSIENT -> transient?.second; else -> null }
-            Log.i(TAG,"NeuralFuse rhythm evidence: outgoing=${outValid && outEvidence != null} incoming=${inValid && inEvidence != null} source=${source != null} transient=${transient != null} processedOut=${taps(tick.primary)!=null} processedIn=${taps(standby)!=null}")
-            start(tick.primary, standby, runPlan, standby.currentPosition, prepared, choice, tempo,
-                selected.reason)
+            val bridge = analyzer.fusionBridge(inKey).takeIf { settings.fusionGeneratedBeats && inValid && outValid }
+            val safeTiming = if (runPlan.beatLocked) abs(standby.currentPosition-from)<=40L
+                else abs(standby.currentPosition-runPlan.cueInMs)<=40L && abs(tick.positionMs-runPlan.cueOutMs)<=120L
+            val placement = IncomingBridgePolicy.choose(runPlan,bridge,outgoingHasRhythm,
+                taps(tick.primary)!=null,taps(standby)!=null,
+                FusionPlanner.rhythmHarmonyAllowed(outSignature?.outro,inSignature?.intro),
+                { a,b -> inSignature?.hasVocalsBetween(a,b) }, { a,b -> outSignature?.hasVocalsBetween(a,b) },
+                { a,b -> inSignature?.hasVocalsBetween(a,b) },safeTiming)
+            Log.i(TAG,"NeuralFuse incoming bridge: ready=${bridge!=null} placement=${placement?.mode} deck=${placement?.deck}")
+            start(tick.primary, standby, runPlan, standby.currentPosition, placement,
+                if (!settings.fusionGeneratedBeats) "Neural bridge disabled" else if (bridge==null) "Incoming source material unavailable" else "No safe incoming fragment for this cue")
         } else start(tick.primary, standby, runPlan, from)
     }
 
@@ -358,8 +359,7 @@ class DualDeckTransportCoordinator @Inject constructor(
     }
 
     private fun start(outgoing: ExoPlayer, incoming: ExoPlayer, plan: MixPlan, startIn: Long,
-                      loop: RhythmLoop? = null, rhythmChoice: RhythmChoice? = null,
-                      sourceBeatMs: Double? = null, rhythmReason: String? = null) {
+                      placement: BridgePlacement? = null, rhythmReason: String? = null) {
         finishTempoGlide()
         val userParameters = outgoing.playbackParameters
         val outSink = taps(outgoing)
@@ -385,10 +385,10 @@ class DualDeckTransportCoordinator @Inject constructor(
             )
         }
         plan.echoDelayUs?.let { outSink?.echo?.schedule(plan.cueOutMs * 1000, plan.overlapMs * 1000, it) }
-        val rhythmTap = when(rhythmChoice?.deck) { RhythmDeck.OUTGOING -> outSink; RhythmDeck.INCOMING -> inSink; null -> null }
-        val rhythmScheduled = loop != null && rhythmChoice != null && rhythmTap?.rhythm?.scheduleChoice(loop,rhythmChoice,sourceBeatMs) == true
-        val rhythmStatus = if (rhythmScheduled) "${rhythmChoice!!.kind.label} · ${rhythmChoice.deck.name.lowercase()} deck armed"
-            else if (rhythmChoice != null) "Rhythm buffer or timing rejected" else rhythmReason
+        val rhythmTap = when(placement?.deck) { RhythmDeck.OUTGOING -> outSink; RhythmDeck.INCOMING -> inSink; null -> null }
+        val rhythmScheduled = placement != null && rhythmTap?.rhythm?.scheduleBridge(placement) == true
+        val rhythmStatus = if (rhythmScheduled) "${placement!!.mode.label} · ${placement.deck.name.lowercase()} deck armed"
+            else if (placement != null) "Neural bridge buffer or timing rejected" else rhythmReason
         if (settings.fusionEnabled) Log.i(TAG,"NeuralFuse rhythm: $rhythmStatus")
         if (plan.beatLocked) {
             outSink?.kicks?.enabled = true
@@ -402,10 +402,8 @@ class DualDeckTransportCoordinator @Inject constructor(
             outSink, inSink,
             SystemClock.elapsedRealtime(), settings.fusionEnabled,
         )
-        started.rhythmDeck = if (rhythmScheduled) rhythmChoice?.deck else null
-        started.rhythmChoice = rhythmChoice.takeIf { rhythmScheduled }
-        started.rhythmLoop = loop.takeIf { rhythmScheduled }
-        started.rhythmSourceBeatMs = sourceBeatMs
+        started.rhythmDeck = if (rhythmScheduled) placement?.deck else null
+        started.bridgePlacement = placement.takeIf { rhythmScheduled }
         session = started
         _telemetry.update {
             it.copy(
@@ -413,7 +411,7 @@ class DualDeckTransportCoordinator @Inject constructor(
                 fusion = started.fusion,
                 outgoingGain = outgoing.volume, incomingGain = incoming.volume,
                 rhythmPrepared = rhythmScheduled, rhythmRendered = false,
-                rhythmStatus = rhythmStatus, rhythmKind = rhythmChoice?.kind?.label?.takeIf { rhythmScheduled },
+                rhythmStatus = rhythmStatus, rhythmKind = placement?.mode?.label?.takeIf { rhythmScheduled },
                 rhythmPeak = 0f, rhythmActive = false,
                 beatSyncLost = false, effectsAvailable = (plan.bassSwapAtMs != null && outSink != null && inSink != null) || (plan.echoDelayUs != null && outSink != null),
                 blendProgress = 0f,
@@ -502,19 +500,33 @@ class DualDeckTransportCoordinator @Inject constructor(
             val routesAvailable = !active.fusion || (taps(incoming, true) != null && taps(outgoing, true) != null)
             val rhythmTap = when(active.rhythmDeck) { RhythmDeck.OUTGOING -> active.outgoingTaps; RhythmDeck.INCOMING -> active.incomingTaps; null -> null }
             val rhythmRoute = when(active.rhythmDeck) { RhythmDeck.OUTGOING -> taps(outgoing,true)!=null; RhythmDeck.INCOMING -> taps(incoming,true)!=null; null -> false }
-            val choice = active.rhythmChoice
+            val choice = active.bridgePlacement
             val rhythmPosition = if (active.rhythmDeck == RhythmDeck.OUTGOING) outgoing.currentPosition else inPos
-            val cancelled = active.continuityRecovering || !rhythmRoute || (choice?.crossDeck == true && lock?.lost == true)
-            if (active.fusion && cancelled) {
-                rhythmTap?.rhythm?.clear()
-                active.rhythmRearmed = true // route/sync loss is terminal for this rhythm command
+            // Outgoing preview follows a predicted incoming clock. Cancel, rather than
+            // silently pretending an independent sink is sample-synchronized.
+            val pairDrift = choice?.monitorPair == true && elapsed > 800 &&
+                abs(inPos-active.plan.incomingTimeFor(outgoing.currentPosition)) > 100L
+            if (active.fusion && choice != null && active.bridgeCancelled == null) {
+                active.bridgeCancelled = when {
+                    !rhythmRoute -> "processed route unavailable"
+                    active.continuityRecovering -> "buffer recovery"
+                    pairDrift -> "incoming preview timing drift"
+                    choice.mode == BridgeMode.RHYTHM && active.plan.beatLocked && lock?.lost == true -> "beat synchronization lost"
+                    else -> null
+                }
+                if (active.bridgeCancelled != null) {
+                    if (rhythmRoute && !active.continuityRecovering) rhythmTap?.rhythm?.fadeOut()
+                    else rhythmTap?.rhythm?.clear()
+                    active.rhythmRearmed = true
+                }
             }
+            val cancelled = active.bridgeCancelled != null
             // A sink can flush once during initial startup. Rearm only the same immutable
             // session, before its window is mostly over; never resurrect a cancelled mix.
             if (active.fusion && !cancelled && choice != null && !active.rhythmEverRendered && !active.rhythmRearmed &&
                 rhythmTap?.rhythm?.armed == false && rhythmPosition < choice.endMs-1500) {
                 active.rhythmRearmed = true
-                active.rhythmLoop?.let { rhythmTap?.rhythm?.scheduleChoice(it,choice,active.rhythmSourceBeatMs) }
+                rhythmTap?.rhythm?.scheduleBridge(choice)
             }
             val rhythmRendered = rhythmTap?.rhythm?.rendered == true
             if (rhythmRendered) {
@@ -522,7 +534,7 @@ class DualDeckTransportCoordinator @Inject constructor(
                 active.rhythmPeak = maxOf(active.rhythmPeak,rhythmTap?.rhythm?.peak ?: 0f)
                 active.rhythmPeaks = rhythmTap?.rhythm?.peakBins().orEmpty()
             }
-            val rhythmActive = rhythmRendered && choice != null && rhythmPosition in choice.startMs until choice.endMs
+            val rhythmActive = rhythmRendered && !cancelled && choice != null && rhythmPosition in choice.startMs until choice.endMs
             if (active.fusion && !routesAvailable) {
                 active.outgoingTaps?.eq?.clear(); active.incomingTaps?.eq?.clear()
                 active.outgoingTaps?.echo?.clear()
@@ -543,8 +555,8 @@ class DualDeckTransportCoordinator @Inject constructor(
                 rhythmPeak = active.rhythmPeak, rhythmPeaks = active.rhythmPeaks,
                 rhythmStatus = when {
                     rhythmActive -> "${it.rhythmKind} · PCM rendered"
+                    choice != null && cancelled -> "Neural bridge stopped: ${active.bridgeCancelled}"
                     choice != null && rhythmPosition >= choice.endMs -> if (active.rhythmEverRendered) "Rhythm window complete" else "Rhythm window ended without rendered samples"
-                    choice != null && cancelled -> "Rhythm stopped: ${if (!rhythmRoute) "processed route unavailable" else if (active.continuityRecovering) "buffer recovery" else "beat synchronization lost"}"
                     choice != null && rhythmTap?.rhythm?.armed != true -> "Rhythm cancelled or sink flushed"
                     else -> it.rhythmStatus
                 },
@@ -723,6 +735,7 @@ class DualDeckTransportCoordinator @Inject constructor(
         armedKicks = null
         if (pairKey != null) analyzer.resetFusion()
         pairKey = null
+        rhythmPreparationReported = false
         decision = null
         decisionInputs = null
         cuedStandbyFor = null

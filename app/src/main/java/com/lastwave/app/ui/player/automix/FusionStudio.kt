@@ -84,7 +84,7 @@ internal fun FusionStudio(telemetry: DeckBlendTelemetry, preview: AutoMixWavefor
                     }
                     Text(when {
                         telemetry.rhythmRendered -> telemetry.rhythmStatus ?: "Rhythm PCM rendered"
-                        telemetry.rhythmPrepared -> "Rhythm loop prepared; awaiting execution"
+                        telemetry.rhythmPrepared -> "Incoming source bridge prepared; awaiting execution"
                         else -> telemetry.rhythmStatus ?: "Waiting for rhythm analysis"
                     }, color = StudioContent.copy(alpha = .75f), style = MaterialTheme.typography.bodySmall)
                     telemetry.continuityStatus?.let { Text(it, color = From, style = MaterialTheme.typography.labelMedium) }
@@ -99,7 +99,7 @@ internal fun FusionStudio(telemetry: DeckBlendTelemetry, preview: AutoMixWavefor
                     if (view.echoDelayUs != null) JourneyLine("Echo tail", "Planned delay ${view.echoDelayUs / 1000} ms", complete)
                     JourneyLine("Gain handover", "${view.overlapMs / 1000.0}s planned overlap", complete)
                     JourneyLine("Restore", "Return normal playback parameters", false)
-                    JourneyLine("Rhythm Bridge", when {
+                    JourneyLine("Neural Source Bridge", when {
                         telemetry.rhythmRendered -> telemetry.rhythmStatus ?: "PCM overlay rendered"
                         telemetry.rhythmPrepared -> "Prepared; not yet confirmed rendered"
                         else -> telemetry.rhythmStatus ?: "Waiting for rhythm analysis"

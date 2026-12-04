@@ -42,7 +42,20 @@ object FusionPlanner {
             out?.bands?.isNotEmpty() == true && inc?.bands?.isNotEmpty() == true &&
             out.audibleEndMs != null && inc.audibleStartMs != null &&
             out.endMs >= input.outgoingDurationMs - 1250L && inc.startMs <= 750L
-        val duration = minOf(if (echo != null) 3_500L else if (spectral) 8_000L else 6_000L, input.outgoingDurationMs / 5,
+        // Long source-bridge blends require verified audio at both edges. Keep the
+        // conventional short fallback when decode coverage is missing.
+        val edgeCoverage = out != null && inc != null && out.audibleEndMs != null && inc.audibleStartMs != null &&
+            out.endMs >= input.outgoingDurationMs-1250 && inc.startMs<=750 &&
+            abs((input.outgoingSignature?.durationMs ?: 0L)-input.outgoingDurationMs)<=1500 &&
+            input.incomingDurationMs>0 && abs((input.incomingSignature?.durationMs ?: 0L)-input.incomingDurationMs)<=1500
+        val extended = input.settings.fusionGeneratedBeats && edgeCoverage && echo == null
+        val target = if (extended) {
+            val knownFree = input.outgoingSignature?.hasVocalsBetween(input.outgoingDurationMs-20_000,input.outgoingDurationMs)==false &&
+                input.incomingSignature?.hasVocalsBetween(0,20_000)==false
+            if (knownFree && rhythmHarmonyAllowed(out,inc)) 20_000L else 12_000L
+        } else if (echo != null) 3_500L else if (spectral) 8_000L else 6_000L
+        val coverage = if (extended) minOf(input.outgoingDurationMs-(out?.startMs ?: input.outgoingDurationMs),inc?.endMs ?: 0L) else target
+        val duration = minOf(target, coverage, input.outgoingDurationMs / 5,
             if (input.incomingDurationMs > 0) input.incomingDurationMs / 5 else 6_000L)
         if (duration < 500L) return MixBypass("insufficient fade window")
         return MixPlan(input.outgoingDurationMs - duration, 0, duration,

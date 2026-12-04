@@ -12,7 +12,7 @@ internal data class RhythmEvidence(val grid: BeatGrid, val startMs: Long, val en
 }
 
 internal enum class RhythmKind(val label: String) {
-    SOURCE("Source rhythm loop"), TRANSIENT("Source percussion accents"), GENERATED("Generated percussion")
+    SOURCE("Source rhythm loop"), TRANSIENT("Source percussion accents"), ADAPTIVE("Source-adaptive rhythm")
 }
 internal enum class RhythmDeck { OUTGOING, INCOMING }
 internal data class RhythmChoice(val deck: RhythmDeck, val kind: RhythmKind, val grid: BeatGrid,
@@ -23,7 +23,7 @@ internal data class RhythmDecision(val choice: RhythmChoice? = null, val reason:
  * never lay an outgoing periodic beat over an unverified incoming beat grid. */
 internal object RhythmPolicy {
     fun choose(plan: MixPlan, out: RhythmEvidence?, inc: RhythmEvidence?,
-               source: Boolean, transient: Boolean, sourceSafe: Boolean, generated: Boolean,
+               source: Boolean, transient: Boolean, sourceSafe: Boolean, adaptive: Boolean,
                outRoute: Boolean, inRoute: Boolean, allowMatched: Boolean = true): RhythmDecision {
         if (plan.overlapMs < 3000) return RhythmDecision(reason = "Overlap too short for rhythm")
         if (!outRoute && !inRoute) return RhythmDecision(reason = "Processed PCM route unavailable")
@@ -35,29 +35,24 @@ internal object RhythmPolicy {
         if (matched && inRoute && outRoute) {
             val kind = when {
                 source && sourceSafe && abs(plan.tempoRatio-1f) <= .01f -> RhythmKind.SOURCE
+                adaptive -> RhythmKind.ADAPTIVE
                 transient -> RhythmKind.TRANSIENT
-                generated -> RhythmKind.GENERATED
                 else -> null
             }
             if (kind != null) return RhythmDecision(RhythmChoice(RhythmDeck.INCOMING, kind, inc!!.grid,
                 iStart, iEnd, plan.tempoRatio, crossDeck = true), "Matched rhythm prepared")
         }
-        // For a non-locked blend, prefer the late incoming accent over the quiet outro.
-        // Accent timing is derived from the selected deck, not the opposite track.
-        val late = iStart + ((iEnd - iStart)*.58).roundToLong()
-        if (inRoute && inc?.covers(late, iEnd) == true && generated && iEnd-late >= 1500) {
-            return RhythmDecision(RhythmChoice(RhythmDeck.INCOMING, RhythmKind.GENERATED, inc.grid,
-                late, iEnd, plan.tempoRatio), "Incoming rhythm accent (not beatmatched across tracks)")
-        }
+        // With unverified cross-deck timing, keep the original song's rhythm on
+        // its own deck. Never substitute the incoming song or a generic beat.
         val early = oStart + (plan.overlapMs*.55).roundToLong()
-        if (outRoute && out?.covers(oStart, early) == true && early-oStart >= 1500 && (transient || generated)) {
+        if (outRoute && out?.covers(oStart, early) == true && early-oStart >= 1500 && (transient || adaptive)) {
             return RhythmDecision(RhythmChoice(RhythmDeck.OUTGOING,
-                if (transient) RhythmKind.TRANSIENT else RhythmKind.GENERATED, out.grid,
-                oStart, early, 1f), "Outgoing rhythmic exit (not beatmatched across tracks)")
+                if (adaptive) RhythmKind.ADAPTIVE else RhythmKind.TRANSIENT, out.grid,
+                oStart, early, 1f), "Outgoing source rhythm (not beatmatched across tracks)")
         }
         return RhythmDecision(reason = when {
-            out == null && inc == null -> "No reliable local beat timing"
-            !generated && !transient && !sourceSafe -> "No verified source rhythm; generated beats disabled"
+            out == null -> "No reliable outgoing rhythm at this cue"
+            !adaptive && !transient -> "No prepared outgoing rhythm buffer"
             else -> "No verified rhythm within this cue or supported deck"
         })
     }
@@ -72,27 +67,68 @@ internal object RhythmPolicy {
     }
 }
 
-/** Original, synthesized short kick/hat accents. No copyrighted samples or stems. */
+/** Source-conditioned four-beat texture. No synthetic drum oscillator, noise or
+ * incoming-song audio. Keep the actual accents, including offbeats and their
+ * relative levels. Frequency shaping reduces (but cannot isolate) melodic content.
+ * Run only on the analysis worker, never during the transition or audio callback.
+ */
 internal object RhythmPercussion {
-    fun generate(beatMs: Double): RhythmLoop? {
-        if (!beatMs.isFinite() || beatMs !in 333.0..858.0) return null
-        val rate = 24000
-        val beatFrames = (rate * beatMs / 1000).roundToInt()
-        val frames = beatFrames * 2
-        val samples = FloatArray(frames * 2)
-        var noise = 0x12345678
-        var prev = 0.0
-        for (i in 0 until frames) {
-            val t = (i % beatFrames).toDouble()/rate
-            val kick = sin(2*PI*(48*t+1.7*(1-exp(-t*45)))) * exp(-t*24) * min(1.0,t*600) * .84
-            val hatT = ((i % beatFrames) % (beatFrames/2)).toDouble()/rate
-            noise = noise * 1664525 + 1013904223
-            val n = (noise ushr 8)/8388608.0-1.0
-            val high = n-prev; prev=n
-            val hat = high * exp(-hatT*110) * min(1.0,hatT*1000) * .09
-            val v = (kick+hat).coerceIn(-1.0,1.0).toFloat()
-            samples[i*2]=v; samples[i*2+1]=v
+    fun adapt(pcm: FloatArray, rate: Int, startMs: Double, grid: BeatGrid): RhythmLoop? {
+        if (rate !in 8000..48000 || grid.bpm !in 70f..180f || !(grid.confidence >= .60f) ||
+            !startMs.isFinite() || !grid.downbeatMs.isFinite() || pcm.any { !it.isFinite() }) return null
+        val beat = (grid.beatMs*rate/1000).roundToInt()
+        val frames = beat*4
+        if (pcm.size < frames || frames > rate*8) return null
+        val end = startMs + pcm.size*1000.0/rate
+        // Try verified four-beat sections; no assumed accent at every beat.
+        var pos = grid.downbeatAtOrAfter(startMs+30)
+        var best: FloatArray? = null
+        var bestScore = 0.0
+        while (pos+4*grid.beatMs+30 <= end) {
+            val offset = ((pos-startMs)*rate/1000).roundToInt()
+            if (offset >= 0 && offset+frames <= pcm.size) {
+                val pattern = FloatArray(frames*2)
+                var score = 0.0
+                var hits = 0
+                for (slot in 0 until 8) {
+                    val local = (slot*beat/2.0).roundToInt()
+                    val available = min(beat/2, frames-local)
+                    val attack = min((rate*.055).roundToInt(),available/3)
+                    val tailStart = min(available-1,(rate*.11).roundToInt())
+                    val tailEnd = min(available,(rate*.23).roundToInt())
+                    if (attack < 1 || tailEnd <= tailStart) continue
+                    var a = 0.0; var b = 0.0
+                    for (i in 0 until attack) { val x=pcm[offset+local+i].toDouble(); a+=x*x }
+                    for (i in tailStart until tailEnd) { val x=pcm[offset+local+i].toDouble(); b+=x*x }
+                    a/=attack; b/=(tailEnd-tailStart)
+                    val contrast=a/(b+1e-8)
+                    if (a < .00008 || contrast < 1.8) continue
+                    hits++
+                    score += sqrt(a)*min(contrast,12.0)
+                    val n = min(available,(rate*.19).roundToInt())
+                    // Keep original bass/transient tone and high-frequency detail;
+                    // attenuate sustained mids. Not a separated percussion stem.
+                    var low=0.0; var mid=0.0
+                    val loAlpha=1-exp(-2*PI*210/rate)
+                    val midAlpha=1-exp(-2*PI*1800/rate)
+                    for (i in 0 until n) {
+                        val x=pcm[offset+local+i].toDouble()
+                        low+=loAlpha*(x-low); mid+=midAlpha*(x-mid)
+                        val edge=min(1.0,i/(rate*.004))*min(1.0,(n-1-i)/(rate*.025))
+                        val decay=exp(-i/(rate*.11))
+                        val v=((low*.8+(x-mid)*.55+(mid-low)*.12)*edge*decay).toFloat()
+                        pattern[(local+i)*2]=v; pattern[(local+i)*2+1]=v
+                    }
+                }
+                val peak=pattern.maxOf { abs(it) }
+                if (hits >= 3 && peak >= .012f && score > bestScore) {
+                    val gain=min(4f,.82f/peak)
+                    for (i in pattern.indices) pattern[i]*=gain
+                    best=pattern; bestScore=score
+                }
+            }
+            pos += grid.barMs
         }
-        return RhythmLoop.create(samples,rate,frames)
+        return best?.let { RhythmLoop.create(it,rate,frames) }
     }
 }

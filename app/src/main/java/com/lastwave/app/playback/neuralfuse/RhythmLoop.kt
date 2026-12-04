@@ -112,7 +112,9 @@ class RhythmLoop private constructor(val sampleRate: Int, val frames: Int, inter
  * output mixer; deck gain and downstream time stretch still apply. No audio-thread allocations.
  */
 class NeuralFuseRhythmStage {
-    private class Command(val loop: RhythmLoop, val startUs: Long, val lengthUs: Long, val ratio: Float, val anchorUs: Long, val peakWet: Float, val kind: RhythmKind) {
+    private class Command(val loop: RhythmLoop, val startUs: Long, val lengthUs: Long, val ratio: Float, val anchorUs: Long, val peakWet: Float, val kind: RhythmKind, val repeat: Boolean = true) {
+        @Volatile var releaseRequested = false
+        var releaseAtUs = Double.NaN // owned by the audio thread
         @Volatile var rendered = false
         @Volatile var peak = 0f
         val peaks = AtomicIntegerArray(48)
@@ -131,7 +133,7 @@ class NeuralFuseRhythmStage {
     internal fun scheduleChoice(loop: RhythmLoop, choice: RhythmChoice, sourceBeatMs: Double? = null): Boolean {
         clear()
         val lengthUs = (choice.endMs-choice.startMs)*1000
-        val originalBeat = if (choice.kind == RhythmKind.GENERATED) choice.grid.beatMs else sourceBeatMs ?: return false
+        val originalBeat = sourceBeatMs ?: return false
         if (!originalBeat.isFinite() || originalBeat <= 0 || choice.grid.bpm !in 70f..180f) return false
         val nominalRatio = choice.grid.beatMs / originalBeat
         val limit = if (choice.kind == RhythmKind.SOURCE) .01 else .065
@@ -147,6 +149,21 @@ class NeuralFuseRhythmStage {
         command.set(Command(loop,choice.startMs*1000,lengthUs,ratio,(choice.grid.downbeatMs*1000).roundToLong(),wet,choice.kind))
         return true
     }
+    internal fun scheduleBridge(placement: BridgePlacement): Boolean {
+        clear()
+        val length = placement.endMs-placement.startMs
+        if (placement.startMs < 0 || length !in 2500L..30000L ||
+            !placement.anchorMs.isFinite() || !placement.periodRatio.isFinite() ||
+            placement.periodRatio !in .90..1.10) return false
+        val rhythmic = placement.mode == BridgeMode.RHYTHM
+        if (!rhythmic && length > placement.material.frames*1000L/placement.material.sampleRate) return false
+        command.set(Command(placement.material,placement.startMs*1000,length*1000,
+            placement.periodRatio.toFloat(),(placement.anchorMs*1000).roundToLong(),
+            if (rhythmic) .23f else .16f,RhythmKind.ADAPTIVE,repeat=rhythmic))
+        return true
+    }
+    /** Soft release for clock drift on an otherwise live sink. Seek/flush use clear(). */
+    internal fun fadeOut() { command.get()?.releaseRequested = true }
     fun clear() { command.set(null) }
     fun process(output: ByteBuffer, channels: Int, rate: Int, mediaUs: Long) {
         val cmd = command.get() ?: return
@@ -159,7 +176,16 @@ class NeuralFuseRhythmStage {
             var localPeak = cmd.peak
             var bin = -1; var binPeak = 0
             for (i in 0 until frames) {
-                val rel = mediaUs - cmd.startUs + i * 1_000_000.0 / rate
+                val nowUs = mediaUs + i * 1_000_000.0 / rate
+                if (cmd.releaseRequested && !cmd.releaseAtUs.isFinite()) {
+                    if (nowUs <= cmd.startUs || nowUs >= cmd.startUs+cmd.lengthUs) {
+                        command.compareAndSet(cmd,null); break
+                    }
+                    cmd.releaseAtUs=nowUs
+                }
+                val release = if(cmd.releaseAtUs.isFinite()) (1.0-(nowUs-cmd.releaseAtUs)/50_000).coerceIn(0.0,1.0) else 1.0
+                if (release<=0.0) { command.compareAndSet(cmd,null); break }
+                val rel = nowUs - cmd.startUs
                 if (rel <= 0.0 || rel >= cmd.lengthUs) continue
                 val t = rel / cmd.lengthUs
                 val currentBin = (t*cmd.peaks.length()).toInt().coerceIn(0,cmd.peaks.length()-1)
@@ -169,10 +195,11 @@ class NeuralFuseRhythmStage {
                 }
                 // Audible only across the middle of the handover; ramp both edges.
                 val envelope = t * (1.0-t)
-                val wet = (16 * cmd.peakWet * envelope * envelope).toFloat()
+                val wet = (16 * cmd.peakWet * envelope * envelope * release).toFloat()
                 val rawPhase = ((mediaUs - cmd.anchorUs + i * 1_000_000.0 / rate) / cmd.ratio * cmd.loop.sampleRate / 1_000_000.0)
-                val phase = ((rawPhase % cmd.loop.frames) + cmd.loop.frames) % cmd.loop.frames
-                val k = phase.toInt(); val next = (k+1) % cmd.loop.frames; val f = (phase-k).toFloat()
+                if (!cmd.repeat && (rawPhase < 0 || rawPhase >= cmd.loop.frames)) continue
+                val phase = if (cmd.repeat) ((rawPhase % cmd.loop.frames) + cmd.loop.frames) % cmd.loop.frames else rawPhase
+                val k = phase.toInt(); val next = if(cmd.repeat) (k+1) % cmd.loop.frames else min(k+1,cmd.loop.frames-1); val f = (phase-k).toFloat()
                 for (ch in 0 until channels) {
                     val index = base + (i*channels+ch)*4
                     val x = output.getFloat(index).let { if (it.isFinite()) it.coerceIn(-1f,1f) else 0f }
